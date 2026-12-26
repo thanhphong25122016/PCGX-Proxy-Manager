@@ -28,6 +28,8 @@ jobs:
           npm test
 
       - name: Build Core, UI & Windows .exe (NSIS Installer + Portable)
+        env:
+          CSC_IDENTITY_AUTO_DISCOVERY: false
         run: npm run build:win
 
       - name: Upload Windows Installer & Portable Artifacts
