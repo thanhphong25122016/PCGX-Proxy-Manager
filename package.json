@@ -1,0 +1,50 @@
+{
+  "name": "pcgx-proxy-manager",
+  "version": "1.0.0",
+  "description": "PCGX Proxy Manager — Free Proxy Harvester, Multi-Stage Verifier, GeoIP Regional Classifier, Favorites, Stale Health Checker, and Multi-Tab Per-Proxy Isolated Browser (Windows Desktop & Web).",
+  "author": "PCGX",
+  "license": "MIT",
+  "main": "dist/desktop/main.js",
+  "scripts": {
+    "dev:server": "tsx watch src/server/cli.ts",
+    "dev:ui": "vite",
+    "dev:web": "concurrently -n API,UI -c cyan,green \"npm run dev:server\" \"npm run dev:ui\"",
+    "build:node": "tsc -p tsconfig.node.json",
+    "build:ui": "vite build",
+    "build": "npm run build:node && npm run build:ui",
+    "web": "node dist/server/cli.js",
+    "start:web": "npm run build && node dist/server/cli.js",
+    "desktop": "npm run build && electron dist/desktop/main.js",
+    "build:win": "npm run build && electron-builder --win --x64",
+    "build:win:portable": "npm run build && electron-builder --win portable --x64",
+    "test": "vitest run",
+    "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.ui.json --noEmit"
+  },
+  "dependencies": {
+    "express": "^5.3.0",
+    "geoip-lite": "^2.0.3",
+    "lucide-react": "^1.96.0",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "socks": "^2.8.11",
+    "sql.js": "^1.17.0",
+    "ws": "^8.23.4"
+  },
+  "devDependencies": {
+    "@types/express": "^5.0.6",
+    "@types/geoip-lite": "^1.4.4",
+    "@types/node": "^22.15.0",
+    "@types/react": "^19.3.4",
+    "@types/react-dom": "^19.3.0",
+    "@types/sql.js": "^1.16.1",
+    "@types/ws": "^8.18.2",
+    "@vitejs/plugin-react": "^6.4.0",
+    "concurrently": "^10.1.0",
+    "electron": "^35.7.5",
+    "electron-builder": "^26.18.0",
+    "tsx": "^4.23.16",
+    "typescript": "^5.9.3",
+    "vite": "^8.4.6",
+    "vitest": "^5.1.2"
+  }
+}

@@ -1,0 +1,888 @@
+import fs from 'node:fs';
+import path from 'node:path';
+import initSqlJs, { Database, SqlJsStatic } from 'sql.js';
+import {
+  AnonymityLevel,
+  AppSettings,
+  BrowserWorkspace,
+  BrowserWorkspaceTab,
+  CheckHistoryRecord,
+  DashboardStats,
+  GeoCountryBucket,
+  GeoRegionBucket,
+  ProxyFilterQuery,
+  ProxyProtocol,
+  ProxyRecord,
+  ProxySource,
+  ProxySourceType,
+  ProxyStatus,
+  RegionCode,
+} from '../../shared/types';
+import {
+  REGIONS,
+  REGION_LABELS,
+  countryCodeToFlag,
+  getCountryName,
+  getRegionForCountry,
+  normalizeCountryCode,
+} from '../../shared/regions';
+import { makeProxyId } from '../../shared/parser';
+import { DEFAULT_PROXY_SOURCES } from '../harvester/sources';
+
+const DEFAULT_SETTINGS: AppSettings = {
+  autoRecheckFavoritesMinutes: 0,
+  defaultStaleThresholdMinutes: 120,
+  defaultConcurrency: 60,
+  defaultTcpTimeoutMs: 2500,
+  defaultRequestTimeoutMs: 6000,
+};
+
+let sqlJsPromise: Promise<SqlJsStatic> | null = null;
+
+function resolveSqlWasmPath(): string {
+  const candidates = [
+    path.join(__dirname, '../../../node_modules/sql.js/dist/sql-wasm.wasm'),
+    path.join(process.cwd(), 'node_modules/sql.js/dist/sql-wasm.wasm'),
+  ];
+  // Support Electron ASAR unpacked path when packaged
+  if (typeof process.resourcesPath === 'string') {
+    candidates.unshift(
+      path.join(
+        process.resourcesPath,
+        'app.asar.unpacked/node_modules/sql.js/dist/sql-wasm.wasm',
+      ),
+    );
+  }
+  for (const candidate of candidates) {
+    if (fs.existsSync(candidate)) return candidate;
+  }
+  return require.resolve('sql.js/dist/sql-wasm.wasm');
+}
+
+async function getSqlJs(): Promise<SqlJsStatic> {
+  if (!sqlJsPromise) {
+    const wasmPath = resolveSqlWasmPath();
+    sqlJsPromise = initSqlJs({
+      locateFile: () => wasmPath,
+    });
+  }
+  return sqlJsPromise;
+}
+
+export interface UpsertProxyInput {
+  protocol: ProxyProtocol;
+  host: string;
+  port: number;
+  username?: string | null;
+  password?: string | null;
+  countryCode?: string;
+  countryName?: string;
+  region?: RegionCode;
+  city?: string;
+  isp?: string;
+  anonymity?: AnonymityLevel;
+  supportsHttps?: boolean;
+  status: ProxyStatus;
+  latencyMs?: number | null;
+  sources?: string[];
+  isFavorite?: boolean;
+  alias?: string;
+  tags?: string[];
+  notes?: string;
+  checkedAt?: string | null;
+  incrementCheck?: boolean;
+}
+
+export class ProxyDatabase {
+  private db!: Database;
+  private dbPath: string | null;
+  private saveTimer: NodeJS.Timeout | null = null;
+  private dirty = false;
+
+  private constructor(dbPath: string | null) {
+    this.dbPath = dbPath;
+  }
+
+  static async open(dbPath: string | null): Promise<ProxyDatabase> {
+    const instance = new ProxyDatabase(dbPath);
+    const SQL = await getSqlJs();
+
+    if (dbPath && fs.existsSync(dbPath)) {
+      const fileBytes = fs.readFileSync(dbPath);
+      instance.db = new SQL.Database(fileBytes);
+    } else {
+      instance.db = new SQL.Database();
+    }
+
+    instance.initSchema();
+    instance.seedDefaultSources();
+    instance.saveNow();
+    return instance;
+  }
+
+  private initSchema(): void {
+    this.db.run(`
+      CREATE TABLE IF NOT EXISTS proxies (
+        id TEXT PRIMARY KEY,
+        protocol TEXT NOT NULL,
+        host TEXT NOT NULL,
+        port INTEGER NOT NULL,
+        username TEXT,
+        password TEXT,
+        country_code TEXT NOT NULL DEFAULT 'XX',
+        country_name TEXT NOT NULL DEFAULT 'Chưa xác định',
+        region TEXT NOT NULL DEFAULT 'OTHER',
+        city TEXT NOT NULL DEFAULT '',
+        isp TEXT NOT NULL DEFAULT '',
+        anonymity TEXT NOT NULL DEFAULT 'unknown',
+        supports_https INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'unchecked',
+        latency_ms INTEGER,
+        prev_latency_ms INTEGER,
+        check_count INTEGER NOT NULL DEFAULT 0,
+        success_count INTEGER NOT NULL DEFAULT 0,
+        consecutive_failures INTEGER NOT NULL DEFAULT 0,
+        is_favorite INTEGER NOT NULL DEFAULT 0,
+        alias TEXT NOT NULL DEFAULT '',
+        tags_json TEXT NOT NULL DEFAULT '[]',
+        notes TEXT NOT NULL DEFAULT '',
+        sources_json TEXT NOT NULL DEFAULT '[]',
+        first_seen_at TEXT NOT NULL,
+        last_checked_at TEXT,
+        last_used_at TEXT
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_proxies_status ON proxies(status);
+      CREATE INDEX IF NOT EXISTS idx_proxies_region_country ON proxies(region, country_code);
+      CREATE INDEX IF NOT EXISTS idx_proxies_fav ON proxies(is_favorite);
+      CREATE INDEX IF NOT EXISTS idx_proxies_latency ON proxies(latency_ms);
+      CREATE INDEX IF NOT EXISTS idx_proxies_last_checked ON proxies(last_checked_at);
+
+      CREATE TABLE IF NOT EXISTS proxy_sources (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        url TEXT NOT NULL,
+        source_type TEXT NOT NULL DEFAULT 'text',
+        default_protocol TEXT NOT NULL DEFAULT 'http',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        total_fetched INTEGER NOT NULL DEFAULT 0,
+        total_alive INTEGER NOT NULL DEFAULT 0,
+        last_fetched_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS check_history (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        proxy_id TEXT NOT NULL,
+        target_url TEXT NOT NULL,
+        status TEXT NOT NULL,
+        latency_ms INTEGER,
+        error_message TEXT,
+        checked_at TEXT NOT NULL
+      );
+
+      CREATE INDEX IF NOT EXISTS idx_check_history_proxy ON check_history(proxy_id, checked_at DESC);
+
+      CREATE TABLE IF NOT EXISTS browser_workspaces (
+        id TEXT PRIMARY KEY,
+        name TEXT NOT NULL,
+        tabs_json TEXT NOT NULL,
+        updated_at TEXT NOT NULL
+      );
+
+      CREATE TABLE IF NOT EXISTS app_kv (
+        key TEXT PRIMARY KEY,
+        value_json TEXT NOT NULL
+      );
+    `);
+  }
+
+  private seedDefaultSources(): void {
+    const stmt = this.db.prepare(
+      `INSERT OR IGNORE INTO proxy_sources (id, name, url, source_type, default_protocol, enabled)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+    );
+    try {
+      for (const s of DEFAULT_PROXY_SOURCES) {
+        stmt.run([s.id, s.name, s.url, s.sourceType, s.defaultProtocol, s.enabled ? 1 : 0]);
+      }
+    } finally {
+      stmt.free();
+    }
+  }
+
+  private scheduleSave(): void {
+    if (!this.dbPath) return;
+    this.dirty = true;
+    if (this.saveTimer) return;
+    this.saveTimer = setTimeout(() => {
+      this.saveTimer = null;
+      this.saveNow();
+    }, 350);
+  }
+
+  saveNow(): void {
+    if (!this.dbPath) return;
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    const dir = path.dirname(this.dbPath);
+    if (!fs.existsSync(dir)) {
+      fs.mkdirSync(dir, { recursive: true });
+    }
+    const data = this.db.export();
+    const tmpPath = `${this.dbPath}.tmp`;
+    fs.writeFileSync(tmpPath, Buffer.from(data));
+    fs.renameSync(tmpPath, this.dbPath);
+    this.dirty = false;
+  }
+
+  close(): void {
+    if (this.dirty) {
+      this.saveNow();
+    }
+    if (this.saveTimer) {
+      clearTimeout(this.saveTimer);
+      this.saveTimer = null;
+    }
+    this.db.close();
+  }
+
+  private queryAll<T extends Record<string, unknown>>(
+    sql: string,
+    params: unknown[] = [],
+  ): T[] {
+    const stmt = this.db.prepare(sql);
+    try {
+      stmt.bind(params as (string | number | null | Uint8Array)[]);
+      const rows: T[] = [];
+      while (stmt.step()) {
+        rows.push(stmt.getAsObject() as T);
+      }
+      return rows;
+    } finally {
+      stmt.free();
+    }
+  }
+
+  private queryOne<T extends Record<string, unknown>>(
+    sql: string,
+    params: unknown[] = [],
+  ): T | null {
+    const rows = this.queryAll<T>(sql, params);
+    return rows.length > 0 ? rows[0] : null;
+  }
+
+  private mapProxyRow(row: Record<string, unknown>): ProxyRecord {
+    return {
+      id: String(row.id),
+      protocol: String(row.protocol) as ProxyProtocol,
+      host: String(row.host),
+      port: Number(row.port),
+      username: row.username != null ? String(row.username) : null,
+      password: row.password != null ? String(row.password) : null,
+      countryCode: String(row.country_code),
+      countryName: String(row.country_name),
+      region: String(row.region) as RegionCode,
+      city: String(row.city ?? ''),
+      isp: String(row.isp ?? ''),
+      anonymity: String(row.anonymity ?? 'unknown') as AnonymityLevel,
+      supportsHttps: Number(row.supports_https) === 1,
+      status: String(row.status) as ProxyStatus,
+      latencyMs: row.latency_ms != null ? Number(row.latency_ms) : null,
+      prevLatencyMs: row.prev_latency_ms != null ? Number(row.prev_latency_ms) : null,
+      checkCount: Number(row.check_count ?? 0),
+      successCount: Number(row.success_count ?? 0),
+      consecutiveFailures: Number(row.consecutive_failures ?? 0),
+      isFavorite: Number(row.is_favorite) === 1,
+      alias: String(row.alias ?? ''),
+      tags: safeParseJsonArray(row.tags_json),
+      notes: String(row.notes ?? ''),
+      sources: safeParseJsonArray(row.sources_json),
+      firstSeenAt: String(row.first_seen_at),
+      lastCheckedAt: row.last_checked_at != null ? String(row.last_checked_at) : null,
+      lastUsedAt: row.last_used_at != null ? String(row.last_used_at) : null,
+    };
+  }
+
+  getProxyById(id: string): ProxyRecord | null {
+    const row = this.queryOne(`SELECT * FROM proxies WHERE id = ?`, [id]);
+    return row ? this.mapProxyRow(row) : null;
+  }
+
+  upsertProxy(input: UpsertProxyInput): ProxyRecord {
+    const now = new Date().toISOString();
+    const id = makeProxyId(input.protocol, input.host, input.port);
+    const existing = this.getProxyById(id);
+
+    const countryCode = normalizeCountryCode(input.countryCode ?? existing?.countryCode ?? 'XX');
+    const countryName = input.countryName || existing?.countryName || getCountryName(countryCode);
+    const region = input.region ?? getRegionForCountry(countryCode);
+    const city = input.city ?? existing?.city ?? '';
+    const isp = input.isp ?? existing?.isp ?? '';
+    const anonymity = input.anonymity ?? existing?.anonymity ?? 'unknown';
+    const supportsHttps =
+      input.supportsHttps !== undefined
+        ? input.supportsHttps
+        : (existing?.supportsHttps ?? input.protocol === 'https');
+
+    const mergedSources = Array.from(
+      new Set([...(existing?.sources ?? []), ...(input.sources ?? [])].filter(Boolean)),
+    );
+
+    const incrementCheck = input.incrementCheck ?? input.status !== 'unchecked';
+    const checkCount = (existing?.checkCount ?? 0) + (incrementCheck ? 1 : 0);
+    const successCount =
+      (existing?.successCount ?? 0) + (incrementCheck && input.status === 'alive' ? 1 : 0);
+    const consecutiveFailures = !incrementCheck
+      ? (existing?.consecutiveFailures ?? 0)
+      : input.status === 'alive'
+        ? 0
+        : (existing?.consecutiveFailures ?? 0) + 1;
+
+    const prevLatencyMs =
+      existing?.latencyMs !== undefined && existing?.latencyMs !== null
+        ? existing.latencyMs
+        : (input.latencyMs ?? null);
+    const latencyMs =
+      input.status === 'alive'
+        ? (input.latencyMs ?? existing?.latencyMs ?? null)
+        : (existing?.latencyMs ?? null);
+
+    const checkedAt =
+      input.checkedAt !== undefined
+        ? input.checkedAt
+        : incrementCheck
+          ? now
+          : (existing?.lastCheckedAt ?? null);
+
+    const username = input.username !== undefined ? input.username : (existing?.username ?? null);
+    const password = input.password !== undefined ? input.password : (existing?.password ?? null);
+    const isFavorite = input.isFavorite ?? existing?.isFavorite ?? false;
+    const alias = input.alias ?? existing?.alias ?? '';
+    const tags = input.tags ?? existing?.tags ?? [];
+    const notes = input.notes ?? existing?.notes ?? '';
+    const firstSeenAt = existing?.firstSeenAt ?? now;
+    const lastUsedAt = existing?.lastUsedAt ?? null;
+
+    this.db.run(
+      `INSERT INTO proxies (
+        id, protocol, host, port, username, password,
+        country_code, country_name, region, city, isp,
+        anonymity, supports_https, status, latency_ms, prev_latency_ms,
+        check_count, success_count, consecutive_failures,
+        is_favorite, alias, tags_json, notes, sources_json,
+        first_seen_at, last_checked_at, last_used_at
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ON CONFLICT(id) DO UPDATE SET
+        username = excluded.username,
+        password = excluded.password,
+        country_code = excluded.country_code,
+        country_name = excluded.country_name,
+        region = excluded.region,
+        city = excluded.city,
+        isp = excluded.isp,
+        anonymity = excluded.anonymity,
+        supports_https = excluded.supports_https,
+        status = excluded.status,
+        latency_ms = excluded.latency_ms,
+        prev_latency_ms = excluded.prev_latency_ms,
+        check_count = excluded.check_count,
+        success_count = excluded.success_count,
+        consecutive_failures = excluded.consecutive_failures,
+        is_favorite = excluded.is_favorite,
+        alias = excluded.alias,
+        tags_json = excluded.tags_json,
+        notes = excluded.notes,
+        sources_json = excluded.sources_json,
+        last_checked_at = excluded.last_checked_at`,
+      [
+        id,
+        input.protocol,
+        input.host.toLowerCase(),
+        input.port,
+        username,
+        password,
+        countryCode,
+        countryName,
+        region,
+        city,
+        isp,
+        anonymity,
+        supportsHttps ? 1 : 0,
+        input.status,
+        latencyMs,
+        prevLatencyMs,
+        checkCount,
+        successCount,
+        consecutiveFailures,
+        isFavorite ? 1 : 0,
+        alias,
+        JSON.stringify(tags),
+        notes,
+        JSON.stringify(mergedSources),
+        firstSeenAt,
+        checkedAt,
+        lastUsedAt,
+      ],
+    );
+
+    this.scheduleSave();
+    return this.getProxyById(id)!;
+  }
+
+  updateProxyMeta(
+    id: string,
+    patch: { isFavorite?: boolean; alias?: string; tags?: string[]; notes?: string },
+  ): ProxyRecord | null {
+    const existing = this.getProxyById(id);
+    if (!existing) return null;
+
+    this.db.run(
+      `UPDATE proxies
+       SET is_favorite = ?, alias = ?, tags_json = ?, notes = ?
+       WHERE id = ?`,
+      [
+        (patch.isFavorite ?? existing.isFavorite) ? 1 : 0,
+        patch.alias ?? existing.alias,
+        JSON.stringify(patch.tags ?? existing.tags),
+        patch.notes ?? existing.notes,
+        id,
+      ],
+    );
+    this.scheduleSave();
+    return this.getProxyById(id);
+  }
+
+  markProxyUsed(id: string): void {
+    const now = new Date().toISOString();
+    this.db.run(`UPDATE proxies SET last_used_at = ? WHERE id = ?`, [now, id]);
+    this.scheduleSave();
+  }
+
+  deleteProxy(id: string): boolean {
+    const existing = this.getProxyById(id);
+    if (!existing) return false;
+    this.db.run(`DELETE FROM proxies WHERE id = ?`, [id]);
+    this.db.run(`DELETE FROM check_history WHERE proxy_id = ?`, [id]);
+    this.scheduleSave();
+    return true;
+  }
+
+  cleanDeadProxies(keepFavorites = true): number {
+    const countRow = this.queryOne<{ cnt: number }>(
+      keepFavorites
+        ? `SELECT COUNT(*) AS cnt FROM proxies WHERE status = 'dead' AND is_favorite = 0`
+        : `SELECT COUNT(*) AS cnt FROM proxies WHERE status = 'dead'`,
+    );
+    const removed = Number(countRow?.cnt ?? 0);
+    if (removed > 0) {
+      if (keepFavorites) {
+        this.db.run(`DELETE FROM proxies WHERE status = 'dead' AND is_favorite = 0`);
+      } else {
+        this.db.run(`DELETE FROM proxies WHERE status = 'dead'`);
+      }
+      this.scheduleSave();
+    }
+    return removed;
+  }
+
+  listProxies(filter: ProxyFilterQuery = {}): { items: ProxyRecord[]; total: number } {
+    const conditions: string[] = [];
+    const params: unknown[] = [];
+
+    if (filter.region && filter.region !== 'ALL') {
+      conditions.push(`region = ?`);
+      params.push(filter.region);
+    }
+    if (filter.countryCode && filter.countryCode !== 'ALL') {
+      conditions.push(`country_code = ?`);
+      params.push(filter.countryCode.toUpperCase());
+    }
+    if (filter.protocol && filter.protocol !== 'ALL') {
+      conditions.push(`protocol = ?`);
+      params.push(filter.protocol);
+    }
+    if (filter.anonymity && filter.anonymity !== 'ALL') {
+      conditions.push(`anonymity = ?`);
+      params.push(filter.anonymity);
+    }
+    if (filter.status && filter.status !== 'ALL') {
+      conditions.push(`status = ?`);
+      params.push(filter.status);
+    }
+    if (filter.maxLatencyMs && filter.maxLatencyMs > 0) {
+      conditions.push(`latency_ms IS NOT NULL AND latency_ms <= ?`);
+      params.push(filter.maxLatencyMs);
+    }
+    if (filter.httpsOnly) {
+      conditions.push(`supports_https = 1`);
+    }
+    if (filter.favoritesOnly) {
+      conditions.push(`is_favorite = 1`);
+    }
+    if (filter.staleMinMinutes && filter.staleMinMinutes > 0) {
+      const cutoff = new Date(Date.now() - filter.staleMinMinutes * 60_000).toISOString();
+      conditions.push(
+        `(
+          (last_checked_at IS NULL AND last_used_at IS NULL)
+          OR MAX(COALESCE(last_checked_at, ''), COALESCE(last_used_at, '')) <= ?
+        )`,
+      );
+      params.push(cutoff);
+    }
+    if (filter.search && filter.search.trim()) {
+      const pattern = `%${filter.search.trim().toLowerCase()}%`;
+      conditions.push(
+        `(LOWER(host) LIKE ? OR CAST(port AS TEXT) LIKE ? OR LOWER(country_name) LIKE ? OR LOWER(country_code) LIKE ? OR LOWER(city) LIKE ? OR LOWER(isp) LIKE ? OR LOWER(alias) LIKE ? OR LOWER(tags_json) LIKE ? OR LOWER(notes) LIKE ?)`,
+      );
+      for (let i = 0; i < 9; i++) params.push(pattern);
+    }
+
+    const where = conditions.length > 0 ? `WHERE ${conditions.join(' AND ')}` : '';
+    const totalRow = this.queryOne<{ cnt: number }>(
+      `SELECT COUNT(*) AS cnt FROM proxies ${where}`,
+      params,
+    );
+    const total = Number(totalRow?.cnt ?? 0);
+
+    const dir = filter.sortDir === 'desc' ? 'DESC' : 'ASC';
+    let orderClause = `ORDER BY CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ${dir}, last_checked_at DESC`;
+    if (filter.sortBy === 'lastChecked') {
+      orderClause = `ORDER BY COALESCE(last_checked_at, '') ${dir}`;
+    } else if (filter.sortBy === 'uptime') {
+      orderClause = `ORDER BY CASE WHEN check_count = 0 THEN 0 ELSE (CAST(success_count AS REAL) / check_count) END ${dir}`;
+    } else if (filter.sortBy === 'country') {
+      orderClause = `ORDER BY country_name ${dir}, latency_ms ASC`;
+    } else if (filter.sortBy === 'firstSeen') {
+      orderClause = `ORDER BY first_seen_at ${dir}`;
+    }
+
+    const limit = Math.min(Math.max(filter.limit ?? 500, 1), 2000);
+    const offset = Math.max(filter.offset ?? 0, 0);
+
+    const rows = this.queryAll(
+      `SELECT * FROM proxies ${where} ${orderClause} LIMIT ? OFFSET ?`,
+      [...params, limit, offset],
+    );
+
+    return {
+      items: rows.map((r) => this.mapProxyRow(r)),
+      total,
+    };
+  }
+
+  getStaleCandidates(thresholdMinutes: number, scope: 'stale' | 'favorites' | 'all'): ProxyRecord[] {
+    if (scope === 'favorites') {
+      return this.listProxies({ favoritesOnly: true, limit: 2000, sortBy: 'lastChecked', sortDir: 'asc' }).items;
+    }
+    if (scope === 'all') {
+      return this.listProxies({ limit: 2000, sortBy: 'lastChecked', sortDir: 'asc' }).items;
+    }
+    return this.listProxies({
+      staleMinMinutes: thresholdMinutes,
+      limit: 2000,
+      sortBy: 'lastChecked',
+      sortDir: 'asc',
+    }).items;
+  }
+
+  getGeoTree(): GeoRegionBucket[] {
+    const rows = this.queryAll<{
+      region: string;
+      country_code: string;
+      country_name: string;
+      alive_cnt: number;
+      total_cnt: number;
+    }>(
+      `SELECT
+        region,
+        country_code,
+        country_name,
+        SUM(CASE WHEN status = 'alive' THEN 1 ELSE 0 END) AS alive_cnt,
+        COUNT(*) AS total_cnt
+       FROM proxies
+       GROUP BY region, country_code, country_name
+       ORDER BY alive_cnt DESC, country_name ASC`,
+    );
+
+    const regionMap = new Map<RegionCode, GeoRegionBucket>();
+    for (const def of REGIONS) {
+      regionMap.set(def.code, {
+        region: def.code,
+        label: def.label,
+        aliveCount: 0,
+        totalCount: 0,
+        countries: [],
+      });
+    }
+
+    for (const row of rows) {
+      const reg = (row.region as RegionCode) || 'OTHER';
+      const bucket = regionMap.get(reg) ?? {
+        region: 'OTHER' as RegionCode,
+        label: REGION_LABELS.OTHER,
+        aliveCount: 0,
+        totalCount: 0,
+        countries: [],
+      };
+      const aliveCount = Number(row.alive_cnt ?? 0);
+      const totalCount = Number(row.total_cnt ?? 0);
+      bucket.aliveCount += aliveCount;
+      bucket.totalCount += totalCount;
+
+      const countryBucket: GeoCountryBucket = {
+        countryCode: String(row.country_code),
+        countryName: String(row.country_name),
+        flag: countryCodeToFlag(String(row.country_code)),
+        region: reg,
+        aliveCount,
+        totalCount,
+      };
+      bucket.countries.push(countryBucket);
+      regionMap.set(reg, bucket);
+    }
+
+    return REGIONS.map((r) => regionMap.get(r.code)!).filter(
+      (b) => b.totalCount > 0 || b.region !== 'OTHER',
+    );
+  }
+
+  getStats(realIp: string | null): DashboardStats {
+    const counts = this.queryOne<{
+      total: number;
+      alive: number;
+      dead: number;
+      fav: number;
+    }>(
+      `SELECT
+        COUNT(*) AS total,
+        SUM(CASE WHEN status = 'alive' THEN 1 ELSE 0 END) AS alive,
+        SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END) AS dead,
+        SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END) AS fav
+       FROM proxies`,
+    );
+
+    const countStale = (mins: number): number => {
+      const cutoff = new Date(Date.now() - mins * 60_000).toISOString();
+      const row = this.queryOne<{ cnt: number }>(
+        `SELECT COUNT(*) AS cnt FROM proxies
+         WHERE status = 'alive' AND (
+           (last_checked_at IS NULL AND last_used_at IS NULL)
+           OR MAX(COALESCE(last_checked_at, ''), COALESCE(last_used_at, '')) <= ?
+         )`,
+        [cutoff],
+      );
+      return Number(row?.cnt ?? 0);
+    };
+
+    const settings = this.getSettings();
+    const lastScanAt = this.getKv<string | null>('last_scan_at', null);
+
+    return {
+      totalProxies: Number(counts?.total ?? 0),
+      aliveProxies: Number(counts?.alive ?? 0),
+      deadProxies: Number(counts?.dead ?? 0),
+      favoriteProxies: Number(counts?.fav ?? 0),
+      staleCount30m: countStale(30),
+      staleCount2h: countStale(120),
+      staleCount6h: countStale(360),
+      staleCount24h: countStale(1440),
+      realIp,
+      lastScanAt,
+      autoRecheckFavoritesMinutes: settings.autoRecheckFavoritesMinutes,
+    };
+  }
+
+  // ---- Sources ----
+
+  listSources(): ProxySource[] {
+    const rows = this.queryAll(`SELECT * FROM proxy_sources ORDER BY enabled DESC, name ASC`);
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      url: String(r.url),
+      sourceType: String(r.source_type) as ProxySourceType,
+      defaultProtocol: String(r.default_protocol) as ProxyProtocol | 'mixed',
+      enabled: Number(r.enabled) === 1,
+      totalFetched: Number(r.total_fetched ?? 0),
+      totalAlive: Number(r.total_alive ?? 0),
+      lastFetchedAt: r.last_fetched_at != null ? String(r.last_fetched_at) : null,
+    }));
+  }
+
+  addSource(input: {
+    name: string;
+    url: string;
+    sourceType: ProxySourceType;
+    defaultProtocol: ProxyProtocol | 'mixed';
+  }): ProxySource {
+    const id = `custom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    this.db.run(
+      `INSERT INTO proxy_sources (id, name, url, source_type, default_protocol, enabled)
+       VALUES (?, ?, ?, ?, ?, 1)`,
+      [id, input.name.trim(), input.url.trim(), input.sourceType, input.defaultProtocol],
+    );
+    this.scheduleSave();
+    return this.listSources().find((s) => s.id === id)!;
+  }
+
+  updateSource(id: string, patch: { enabled?: boolean; name?: string; url?: string }): ProxySource | null {
+    const existing = this.listSources().find((s) => s.id === id);
+    if (!existing) return null;
+    this.db.run(
+      `UPDATE proxy_sources SET enabled = ?, name = ?, url = ? WHERE id = ?`,
+      [
+        (patch.enabled ?? existing.enabled) ? 1 : 0,
+        patch.name ?? existing.name,
+        patch.url ?? existing.url,
+        id,
+      ],
+    );
+    this.scheduleSave();
+    return this.listSources().find((s) => s.id === id) ?? null;
+  }
+
+  deleteSource(id: string): boolean {
+    const existing = this.listSources().find((s) => s.id === id);
+    if (!existing) return false;
+    this.db.run(`DELETE FROM proxy_sources WHERE id = ?`, [id]);
+    this.scheduleSave();
+    return true;
+  }
+
+  recordSourceStats(id: string, fetchedDelta: number, aliveDelta: number): void {
+    const now = new Date().toISOString();
+    this.db.run(
+      `UPDATE proxy_sources
+       SET total_fetched = total_fetched + ?,
+           total_alive = total_alive + ?,
+           last_fetched_at = ?
+       WHERE id = ?`,
+      [fetchedDelta, aliveDelta, now, id],
+    );
+    this.scheduleSave();
+  }
+
+  // ---- Check History ----
+
+  addCheckHistory(entry: {
+    proxyId: string;
+    targetUrl: string;
+    status: 'alive' | 'dead';
+    latencyMs: number | null;
+    errorMessage?: string | null;
+    checkedAt?: string;
+  }): void {
+    this.db.run(
+      `INSERT INTO check_history (proxy_id, target_url, status, latency_ms, error_message, checked_at)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        entry.proxyId,
+        entry.targetUrl,
+        entry.status,
+        entry.latencyMs,
+        entry.errorMessage ?? null,
+        entry.checkedAt ?? new Date().toISOString(),
+      ],
+    );
+    // Keep check_history bounded to latest 5000 entries
+    this.db.run(
+      `DELETE FROM check_history WHERE id NOT IN (SELECT id FROM check_history ORDER BY id DESC LIMIT 5000)`,
+    );
+    this.scheduleSave();
+  }
+
+  getCheckHistory(proxyId: string, limit = 25): CheckHistoryRecord[] {
+    const rows = this.queryAll(
+      `SELECT * FROM check_history WHERE proxy_id = ? ORDER BY checked_at DESC LIMIT ?`,
+      [proxyId, limit],
+    );
+    return rows.map((r) => ({
+      id: Number(r.id),
+      proxyId: String(r.proxy_id),
+      targetUrl: String(r.target_url),
+      status: String(r.status) as 'alive' | 'dead',
+      latencyMs: r.latency_ms != null ? Number(r.latency_ms) : null,
+      errorMessage: r.error_message != null ? String(r.error_message) : null,
+      checkedAt: String(r.checked_at),
+    }));
+  }
+
+  // ---- Workspaces ----
+
+  listWorkspaces(): BrowserWorkspace[] {
+    const rows = this.queryAll(`SELECT * FROM browser_workspaces ORDER BY updated_at DESC`);
+    return rows.map((r) => ({
+      id: String(r.id),
+      name: String(r.name),
+      tabs: safeParseJson<BrowserWorkspaceTab[]>(r.tabs_json, []),
+      updatedAt: String(r.updated_at),
+    }));
+  }
+
+  saveWorkspace(input: { id?: string; name: string; tabs: BrowserWorkspaceTab[] }): BrowserWorkspace {
+    const id = input.id || `ws-${Date.now()}`;
+    const now = new Date().toISOString();
+    this.db.run(
+      `INSERT INTO browser_workspaces (id, name, tabs_json, updated_at)
+       VALUES (?, ?, ?, ?)
+       ON CONFLICT(id) DO UPDATE SET name = excluded.name, tabs_json = excluded.tabs_json, updated_at = excluded.updated_at`,
+      [id, input.name.trim(), JSON.stringify(input.tabs), now],
+    );
+    this.scheduleSave();
+    return this.listWorkspaces().find((w) => w.id === id)!;
+  }
+
+  deleteWorkspace(id: string): boolean {
+    const exists = this.listWorkspaces().some((w) => w.id === id);
+    if (!exists) return false;
+    this.db.run(`DELETE FROM browser_workspaces WHERE id = ?`, [id]);
+    this.scheduleSave();
+    return true;
+  }
+
+  // ---- Settings & KV ----
+
+  getKv<T>(key: string, fallback: T): T {
+    const row = this.queryOne<{ value_json: string }>(`SELECT value_json FROM app_kv WHERE key = ?`, [
+      key,
+    ]);
+    if (!row) return fallback;
+    return safeParseJson<T>(row.value_json, fallback);
+  }
+
+  setKv(key: string, value: unknown): void {
+    this.db.run(
+      `INSERT INTO app_kv (key, value_json) VALUES (?, ?)
+       ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json`,
+      [key, JSON.stringify(value)],
+    );
+    this.scheduleSave();
+  }
+
+  getSettings(): AppSettings {
+    const stored = this.getKv<Partial<AppSettings>>('app_settings', {});
+    return { ...DEFAULT_SETTINGS, ...stored };
+  }
+
+  updateSettings(patch: Partial<AppSettings>): AppSettings {
+    const merged = { ...this.getSettings(), ...patch };
+    this.setKv('app_settings', merged);
+    return merged;
+  }
+}
+
+function safeParseJson<T>(raw: unknown, fallback: T): T {
+  if (typeof raw !== 'string') return fallback;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return fallback;
+  }
+}
+
+function safeParseJsonArray(raw: unknown): string[] {
+  const parsed = safeParseJson<unknown>(raw, []);
+  return Array.isArray(parsed) ? parsed.map(String) : [];
+}
