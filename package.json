@@ -15,8 +15,8 @@
     "web": "node dist/server/cli.js",
     "start:web": "npm run build && node dist/server/cli.js",
     "desktop": "npm run build && electron dist/desktop/main.js",
-    "build:win": "npm run build && electron-builder --win --x64",
-    "build:win:portable": "npm run build && electron-builder --win portable --x64",
+    "build:win": "npm run build && electron-builder --win --x64 --publish never",
+    "build:win:portable": "npm run build && electron-builder --win portable --x64 --publish never",
     "test": "vitest run",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.ui.json --noEmit"
   },

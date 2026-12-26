@@ -20,8 +20,8 @@ win:
     - target: portable
       arch:
         - x64
-  artifactName: "${productName}-${version}-${arch}-${target}.${ext}"
 nsis:
+  artifactName: "${productName}-${version}-${arch}-Setup.${ext}"
   oneClick: false
   perMachine: false
   allowToChangeInstallationDirectory: true
@@ -34,6 +34,8 @@ nsis:
   installerLanguages:
     - vi_VN
     - en_US
+portable:
+  artifactName: "${productName}-${version}-${arch}-Portable.${ext}"
 linux:
   icon: build-resources/icon.png
   target:
