@@ -1,0 +1,9 @@
+node_modules
+dist
+release
+data
+.git
+tests
+build-resources
+*.log
+*.sqlite

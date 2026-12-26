@@ -372,11 +372,12 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
 
   // ---- Web Mode Isolated Browser Launcher ----
   app.post('/api/web-browser/launch', (req, res) => {
-    const { proxyId, url, profileKey, userAgent } = (req.body ?? {}) as {
+    const { proxyId, url, profileKey, userAgent, incognito } = (req.body ?? {}) as {
       proxyId?: string | null;
       url?: string;
       profileKey?: string;
       userAgent?: string;
+      incognito?: boolean;
     };
 
     const proxy = proxyId ? engine.db.getProxyById(proxyId) : null;
@@ -389,6 +390,7 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
       url: url || 'https://whoer.net',
       profileKey: profileKey || `tab-${Date.now()}`,
       userAgent,
+      incognito: Boolean(incognito),
     });
     res.json(result);
   });

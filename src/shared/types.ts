@@ -204,6 +204,7 @@ export interface DashboardStats {
 export interface BrowserTabState {
   id: string;
   partition: string;
+  incognito?: boolean;
   title: string;
   url: string;
   proxyId: string | null;
@@ -222,6 +223,7 @@ export interface BrowserTabState {
 export interface BrowserWorkspaceTab {
   url: string;
   proxyId: string | null;
+  incognito?: boolean;
   webrtcBlock: boolean;
   userAgent: string;
   autoRotateMinutes: number;

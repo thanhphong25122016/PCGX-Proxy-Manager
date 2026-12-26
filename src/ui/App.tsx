@@ -105,12 +105,13 @@ export const App: React.FC = () => {
   const [aliveProxies, setAliveProxies] = useState<ProxyRecord[]>([]);
   const [refreshSignal, setRefreshSignal] = useState(0);
   const [tabsCount, setTabsCount] = useState(1);
+  const [activeTabProxyIds, setActiveTabProxyIds] = useState<string[]>([]);
 
   const [showImport, setShowImport] = useState(false);
   const [editingProxy, setEditingProxy] = useState<ProxyRecord | null>(null);
   const [pendingOpenProxy, setPendingOpenProxy] = useState<ProxyRecord | null>(null);
   const [recheckInitScope, setRecheckInitScope] = useState<
-    'stale' | 'favorites' | 'all' | 'adhoc' | undefined
+    'stale' | 'favorites' | 'all' | 'ids' | 'adhoc' | undefined
   >(undefined);
   const [toasts, setToasts] = useState<ToastItem[]>([]);
 
@@ -416,6 +417,21 @@ export const App: React.FC = () => {
               onOpenImport={() => setShowImport(true)}
               onEditProxy={(p) => setEditingProxy(p)}
               onGoToHarvester={() => navigateView('harvester')}
+              onBulkRecheck={async (ids) => {
+                setRecheckInitScope('ids');
+                setActiveView('recheck');
+                const p = await api.startRecheck({
+                  scope: 'ids',
+                  proxyIds: ids,
+                  staleThresholdMinutes: 0,
+                  targetUrl: '',
+                  concurrency: 40,
+                  timeoutMs: settings.defaultRequestTimeoutMs,
+                  checkHttps: true,
+                });
+                setRecheckProgress(p);
+                pushToast(`Đang kiểm tra hàng loạt ${p.total} proxy đã chọn...`);
+              }}
               onToast={pushToast}
               onDataMutated={handleDataMutated}
             />
@@ -448,6 +464,7 @@ export const App: React.FC = () => {
               onRecheckProgressChange={setRecheckProgress}
               refreshSignal={refreshSignal}
               initialScope={recheckInitScope}
+              activeTabProxyIds={activeTabProxyIds}
               onToast={pushToast}
               onDataMutated={handleDataMutated}
             />
@@ -469,6 +486,7 @@ export const App: React.FC = () => {
               pendingOpenProxy={pendingOpenProxy}
               onPendingOpenHandled={() => setPendingOpenProxy(null)}
               onTabsCountChange={setTabsCount}
+              onTabProxyIdsChange={setActiveTabProxyIds}
               onToast={pushToast}
             />
           </div>

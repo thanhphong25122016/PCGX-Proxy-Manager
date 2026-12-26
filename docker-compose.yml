@@ -1,0 +1,13 @@
+services:
+  pcgx-proxy-manager:
+    build: .
+    container_name: pcgx-proxy-manager
+    restart: unless-stopped
+    ports:
+      - "3845:3845"
+    environment:
+      - HOST=0.0.0.0
+      - PORT=3845
+      - PCGX_DB_PATH=/app/data/pcgx-proxies.sqlite
+    volumes:
+      - ./data:/app/data

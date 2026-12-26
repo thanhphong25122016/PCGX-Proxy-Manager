@@ -1,5 +1,6 @@
 import dns from 'node:dns/promises';
-import geoip from 'geoip-lite';
+import fs from 'node:fs';
+import path from 'node:path';
 import {
   countryCodeToFlag,
   getCountryName,
@@ -8,6 +9,41 @@ import {
 } from '../../shared/regions';
 import { isValidIpv4 } from '../../shared/parser';
 import { RegionCode } from '../../shared/types';
+
+type GeoIpLiteModule = typeof import('geoip-lite');
+let geoipInstance: GeoIpLiteModule | null = null;
+
+/**
+ * Configure global.geodatadir before loading geoip-lite so that packaged
+ * Electron apps (ASAR) read MMDB/DAT files cleanly from app.asar.unpacked.
+ */
+export function resolveGeoDataDir(): string | undefined {
+  if (typeof process.resourcesPath === 'string') {
+    const unpackedDir = path.join(
+      process.resourcesPath,
+      'app.asar.unpacked',
+      'node_modules',
+      'geoip-lite',
+      'data',
+    );
+    if (fs.existsSync(unpackedDir)) {
+      return unpackedDir;
+    }
+  }
+  return undefined;
+}
+
+function getGeoIp(): GeoIpLiteModule {
+  if (!geoipInstance) {
+    const unpackedDir = resolveGeoDataDir();
+    if (unpackedDir) {
+      (globalThis as Record<string, unknown>).geodatadir = unpackedDir;
+    }
+    // eslint-disable-next-line @typescript-eslint/no-require-imports
+    geoipInstance = require('geoip-lite') as GeoIpLiteModule;
+  }
+  return geoipInstance;
+}
 
 export interface GeoLookupResult {
   countryCode: string;
@@ -51,7 +87,7 @@ export function lookupGeoSync(
   let timezone = '';
 
   if (isValidIpv4(ipOrHost)) {
-    const lookedUp = geoip.lookup(ipOrHost);
+    const lookedUp = getGeoIp().lookup(ipOrHost);
     if (lookedUp) {
       countryCode = normalizeCountryCode(lookedUp.country);
       city = lookedUp.city || '';

@@ -1,5 +1,5 @@
-import React, { useState } from 'react';
-import { X } from 'lucide-react';
+import React, { useRef, useState } from 'react';
+import { Upload, X } from 'lucide-react';
 import { ProxyProtocol } from '../../shared/types';
 import { api } from '../lib/api';
 
@@ -14,13 +14,33 @@ export const ImportModal: React.FC<ImportModalProps> = ({ onClose, onImported })
   const [markFavorite, setMarkFavorite] = useState(false);
   const [testImmediately, setTestImmediately] = useState(true);
   const [tagsRaw, setTagsRaw] = useState('');
+  const [fileName, setFileName] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const fileInputRef = useRef<HTMLInputElement | null>(null);
+
+  const isJsonBackup = text.trim().startsWith('[') || text.trim().startsWith('{');
+
+  const handleFileSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) return;
+    try {
+      const content = await file.text();
+      setText(content);
+      setFileName(file.name);
+      if (file.name.toLowerCase().endsWith('.json')) {
+        setTestImmediately(false);
+      }
+      setError(null);
+    } catch {
+      setError('Không thể đọc file đã chọn.');
+    }
+  };
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!text.trim()) {
-      setError('Vui lòng dán ít nhất 1 dòng proxy.');
+      setError('Vui lòng dán danh sách proxy hoặc chọn file .txt / .json.');
       return;
     }
     setSubmitting(true);
@@ -50,18 +70,45 @@ export const ImportModal: React.FC<ImportModalProps> = ({ onClose, onImported })
     <div className="modal-backdrop" onClick={onClose}>
       <div className="modal-card" onClick={(e) => e.stopPropagation()}>
         <div className="modal-header">
-          <h2 className="modal-title">Nhập danh sách Proxy thủ công (Miễn phí / Proxy riêng có User:Pass)</h2>
+          <h2 className="modal-title">
+            Nhập danh sách Proxy / Khôi phục Backup (.txt, .json)
+          </h2>
           <button type="button" className="btn btn-icon btn-ghost" onClick={onClose} aria-label="Đóng">
             <X size={16} />
           </button>
         </div>
 
         <form onSubmit={handleSubmit} style={{ display: 'flex', flexDirection: 'column', gap: 12 }}>
+          <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 8, flexWrap: 'wrap' }}>
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              <input
+                ref={fileInputRef}
+                type="file"
+                accept=".txt,.json,.csv"
+                style={{ display: 'none' }}
+                onChange={(e) => void handleFileSelected(e)}
+              />
+              <button
+                type="button"
+                className="btn btn-sm"
+                onClick={() => fileInputRef.current?.click()}
+              >
+                <Upload size={13} />
+                <span>Chọn file (.txt / .json)</span>
+              </button>
+              {fileName && <span className="badge mono">{fileName}</span>}
+            </div>
+            {isJsonBackup && (
+              <span className="badge badge-success">
+                Nhận diện Backup JSON (giữ nguyên Alias, Nhãn, Ghi chú &amp; ★)
+              </span>
+            )}
+          </div>
+
           <div className="field-group">
             <label className="field-label" htmlFor="import-textarea">
-              Danh sách Proxy (mỗi dòng 1 proxy — hỗ trợ <code>ip:port</code>,{' '}
-              <code>socks5://ip:port</code>, <code>http://user:pass@ip:port</code>,{' '}
-              <code>ip:port:user:pass</code>)
+              Dán danh sách (<code>ip:port</code>, <code>socks5://user:pass@ip:port</code>,{' '}
+              <code>ip:port:user:pass</code>) hoặc nội dung file Backup JSON
             </label>
             <textarea
               id="import-textarea"
@@ -93,7 +140,7 @@ export const ImportModal: React.FC<ImportModalProps> = ({ onClose, onImported })
 
             <div className="field-group">
               <label className="field-label" htmlFor="import-tags">
-                Nhãn phân loại (phân cách bằng dấu phẩy)
+                Gắn thêm Nhãn (phân cách bằng dấu phẩy)
               </label>
               <input
                 id="import-tags"

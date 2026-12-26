@@ -11,6 +11,7 @@ const desktopBridge = {
     create: (opts: {
       url?: string;
       proxyId?: string | null;
+      incognito?: boolean;
       webrtcBlock?: boolean;
       userAgent?: string;
       autoRotateMinutes?: number;

@@ -793,67 +793,147 @@ export class ProxyManagerEngine extends EventEmitter {
     tags?: string[];
     testImmediately?: boolean;
   }): Promise<{ imported: number; alive: number; proxies: ProxyRecord[] }> {
-    const candidates = parseProxyText(params.text, {
-      defaultProtocol: params.defaultProtocol,
-      source: 'manual-import',
-    });
+    interface ImportEntry {
+      candidate: ProxyCandidate;
+      alias?: string;
+      tags?: string[];
+      notes?: string;
+      isFavorite?: boolean;
+    }
+
+    const entries: ImportEntry[] = [];
+    const trimmed = params.text.trim();
+
+    if (trimmed.startsWith('[') || trimmed.startsWith('{')) {
+      try {
+        const parsedJson = JSON.parse(trimmed) as unknown;
+        const arr = Array.isArray(parsedJson)
+          ? parsedJson
+          : Array.isArray((parsedJson as { proxies?: unknown[] })?.proxies)
+            ? (parsedJson as { proxies: unknown[] }).proxies
+            : [];
+        for (const item of arr) {
+          if (!item || typeof item !== 'object') continue;
+          const obj = item as Record<string, unknown>;
+          const host = String(obj.host ?? obj.ip ?? '').trim().toLowerCase();
+          const port = Number(obj.port);
+          if (!host || !Number.isInteger(port) || port < 1 || port > 65535) continue;
+          const rawProto = String(obj.protocol ?? params.defaultProtocol).toLowerCase();
+          const protocol: ProxyProtocol =
+            rawProto === 'https' || rawProto === 'socks4' || rawProto === 'socks5'
+              ? rawProto
+              : rawProto === 'http'
+                ? 'http'
+                : params.defaultProtocol;
+          const itemTags = Array.isArray(obj.tags) ? obj.tags.map(String) : [];
+          const mergedTags = Array.from(new Set([...itemTags, ...(params.tags ?? [])]));
+          entries.push({
+            candidate: {
+              protocol,
+              host,
+              port,
+              username: obj.username ? String(obj.username) : null,
+              password: obj.password ? String(obj.password) : null,
+              source: 'json-backup-import',
+              countryCodeHint: obj.countryCode ? String(obj.countryCode) : undefined,
+              cityHint: obj.city ? String(obj.city) : undefined,
+              ispHint: obj.isp ? String(obj.isp) : undefined,
+            },
+            alias: typeof obj.alias === 'string' ? obj.alias : undefined,
+            tags: mergedTags,
+            notes: typeof obj.notes === 'string' ? obj.notes : undefined,
+            isFavorite:
+              params.markFavorite || (typeof obj.isFavorite === 'boolean' ? obj.isFavorite : undefined),
+          });
+        }
+      } catch {
+        // Fallback to plain-text parsing below
+      }
+    }
+
+    if (entries.length === 0) {
+      const candidates = parseProxyText(params.text, {
+        defaultProtocol: params.defaultProtocol,
+        source: 'manual-import',
+      });
+      for (const c of candidates) {
+        entries.push({
+          candidate: c,
+          tags: params.tags,
+          isFavorite: params.markFavorite,
+        });
+      }
+    }
 
     const savedList: ProxyRecord[] = [];
     let aliveCount = 0;
     const settings = this.db.getSettings();
+    const queue = [...entries];
+    const workerCount = params.testImmediately ? Math.min(16, Math.max(queue.length, 1)) : 1;
 
-    for (const c of candidates) {
-      if (params.testImmediately) {
-        const res = await verifyProxy(c, {
-          tcpTimeoutMs: settings.defaultTcpTimeoutMs,
-          requestTimeoutMs: settings.defaultRequestTimeoutMs,
-          checkHttps: true,
-          realIp: this.realIp,
-        });
-        if (res.alive) aliveCount += 1;
-        const saved = this.db.upsertProxy({
-          protocol: c.protocol,
-          host: c.host,
-          port: c.port,
-          username: c.username ?? null,
-          password: c.password ?? null,
-          countryCode: res.countryCode,
-          countryName: res.countryName,
-          region: res.region,
-          city: res.city,
-          isp: res.isp,
-          anonymity: res.anonymity,
-          supportsHttps: res.supportsHttps,
-          status: res.alive ? 'alive' : 'dead',
-          latencyMs: res.latencyMs,
-          isFavorite: params.markFavorite,
-          tags: params.tags,
-          sources: ['manual-import'],
-          incrementCheck: true,
-        });
-        savedList.push(saved);
-      } else {
-        const geo = await lookupGeo(c.host, c);
-        const saved = this.db.upsertProxy({
-          protocol: c.protocol,
-          host: c.host,
-          port: c.port,
-          username: c.username ?? null,
-          password: c.password ?? null,
-          countryCode: geo.countryCode,
-          countryName: geo.countryName,
-          region: geo.region,
-          city: geo.city,
-          isp: geo.isp,
-          status: 'unchecked',
-          isFavorite: params.markFavorite,
-          tags: params.tags,
-          sources: ['manual-import'],
-          incrementCheck: false,
-        });
-        savedList.push(saved);
-      }
-    }
+    await Promise.all(
+      Array.from({ length: workerCount }, async () => {
+        while (queue.length > 0) {
+          const entry = queue.shift();
+          if (!entry) break;
+          const c = entry.candidate;
+          if (params.testImmediately) {
+            const res = await verifyProxy(c, {
+              tcpTimeoutMs: settings.defaultTcpTimeoutMs,
+              requestTimeoutMs: settings.defaultRequestTimeoutMs,
+              checkHttps: true,
+              realIp: this.realIp,
+            });
+            if (res.alive) aliveCount += 1;
+            const saved = this.db.upsertProxy({
+              protocol: c.protocol,
+              host: c.host,
+              port: c.port,
+              username: c.username ?? null,
+              password: c.password ?? null,
+              countryCode: res.countryCode,
+              countryName: res.countryName,
+              region: res.region,
+              city: res.city,
+              isp: res.isp,
+              anonymity: res.anonymity,
+              supportsHttps: res.supportsHttps,
+              status: res.alive ? 'alive' : 'dead',
+              latencyMs: res.latencyMs,
+              isFavorite: entry.isFavorite,
+              alias: entry.alias,
+              tags: entry.tags,
+              notes: entry.notes,
+              sources: [c.source || 'manual-import'],
+              incrementCheck: true,
+            });
+            savedList.push(saved);
+          } else {
+            const geo = await lookupGeo(c.host, c);
+            const saved = this.db.upsertProxy({
+              protocol: c.protocol,
+              host: c.host,
+              port: c.port,
+              username: c.username ?? null,
+              password: c.password ?? null,
+              countryCode: geo.countryCode,
+              countryName: geo.countryName,
+              region: geo.region,
+              city: geo.city,
+              isp: geo.isp,
+              status: 'unchecked',
+              isFavorite: entry.isFavorite,
+              alias: entry.alias,
+              tags: entry.tags,
+              notes: entry.notes,
+              sources: [c.source || 'manual-import'],
+              incrementCheck: false,
+            });
+            savedList.push(saved);
+          }
+        }
+      }),
+    );
 
     this.db.saveNow();
     this.emitRealtime({ type: 'proxies:changed', payload: { reason: 'manual-import' } });

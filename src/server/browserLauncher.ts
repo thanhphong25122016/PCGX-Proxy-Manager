@@ -9,6 +9,7 @@ export interface LaunchIsolatedBrowserOptions {
   url: string;
   profileKey: string;
   userAgent?: string;
+  incognito?: boolean;
 }
 
 export interface LaunchIsolatedBrowserResult {
@@ -107,6 +108,9 @@ export function launchIsolatedBrowserProfile(
     '--force-webrtc-ip-handling-policy=disable_non_proxied_udp',
   ];
 
+  if (options.incognito) {
+    args.push('--incognito');
+  }
   if (options.proxy) {
     args.push(`--proxy-server=${buildChromiumProxyFlag(options.proxy)}`);
   }

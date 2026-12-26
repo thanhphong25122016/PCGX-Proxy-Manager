@@ -20,6 +20,12 @@ export const HarvesterView: React.FC<HarvesterViewProps> = ({
   onToast,
 }) => {
   const [sources, setSources] = useState<ProxySource[]>([]);
+  const [selectedProtocols, setSelectedProtocols] = useState<ProxyProtocol[]>([
+    'http',
+    'https',
+    'socks4',
+    'socks5',
+  ]);
   const [concurrency, setConcurrency] = useState(60);
   const [tcpTimeoutMs, setTcpTimeoutMs] = useState(2500);
   const [requestTimeoutMs, setRequestTimeoutMs] = useState(6000);
@@ -32,6 +38,12 @@ export const HarvesterView: React.FC<HarvesterViewProps> = ({
   const [newUrl, setNewUrl] = useState('');
   const [newType, setNewType] = useState<ProxySourceType>('text');
   const [newProto, setNewProto] = useState<ProxyProtocol | 'mixed'>('http');
+
+  const toggleProtocol = (proto: ProxyProtocol) => {
+    setSelectedProtocols((prev) =>
+      prev.includes(proto) ? prev.filter((p) => p !== proto) : [...prev, proto],
+    );
+  };
 
   const loadSources = async () => {
     try {
@@ -85,8 +97,13 @@ export const HarvesterView: React.FC<HarvesterViewProps> = ({
   };
 
   const handleStart = async () => {
+    if (selectedProtocols.length === 0) {
+      onToast('Vui lòng chọn ít nhất 1 giao thức cần dò tìm (HTTP/HTTPS/SOCKS4/SOCKS5)', 'warning');
+      return;
+    }
     try {
       const p = await api.startScan({
+        protocols: selectedProtocols,
         concurrency,
         tcpTimeoutMs,
         requestTimeoutMs,
@@ -277,6 +294,22 @@ export const HarvesterView: React.FC<HarvesterViewProps> = ({
         <div className="panel-card">
           <div className="panel-heading">
             <span>Cấu hình Đường ống Kiểm thử</span>
+          </div>
+
+          <div className="field-group">
+            <span className="field-label">Giao thức thu thập & kiểm thử</span>
+            <div style={{ display: 'flex', flexWrap: 'wrap', gap: 10 }}>
+              {(['http', 'https', 'socks4', 'socks5'] as ProxyProtocol[]).map((proto) => (
+                <label key={proto} className="checkbox-label mono">
+                  <input
+                    type="checkbox"
+                    checked={selectedProtocols.includes(proto)}
+                    onChange={() => toggleProtocol(proto)}
+                  />
+                  <span>{proto.toUpperCase()}</span>
+                </label>
+              ))}
+            </div>
           </div>
 
           <div className="slider-group">

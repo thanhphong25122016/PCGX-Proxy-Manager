@@ -5,6 +5,7 @@ import {
   ArrowRight,
   Download,
   ExternalLink,
+  EyeOff,
   FolderOpen,
   Globe,
   Plus,
@@ -31,6 +32,7 @@ interface BrowserViewProps {
   pendingOpenProxy: ProxyRecord | null;
   onPendingOpenHandled: () => void;
   onTabsCountChange: (count: number) => void;
+  onTabProxyIdsChange?: (proxyIds: string[]) => void;
   onToast: (msg: string, tone?: 'success' | 'warning' | 'danger') => void;
 }
 
@@ -43,6 +45,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
   pendingOpenProxy,
   onPendingOpenHandled,
   onTabsCountChange,
+  onTabProxyIdsChange,
   onToast,
 }) => {
   const desktop = isDesktopMode();
@@ -56,6 +59,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
           {
             id: 'web-tab-1',
             partition: 'persist:pcgx-tab-1',
+            incognito: false,
             title: 'Phiên Tab #1',
             url: DEFAULT_URL,
             proxyId: null,
@@ -94,7 +98,13 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
 
   useEffect(() => {
     onTabsCountChange(tabs.length);
-  }, [tabs.length, onTabsCountChange]);
+    if (onTabProxyIdsChange) {
+      const ids = Array.from(
+        new Set(tabs.map((t) => t.proxyId).filter((id): id is string => Boolean(id))),
+      );
+      onTabProxyIdsChange(ids);
+    }
+  }, [tabs, onTabsCountChange, onTabProxyIdsChange]);
 
   useEffect(() => {
     if (activeTab) {
@@ -277,23 +287,31 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
   const proxyById = (id: string | null) =>
     id ? mergedProxies.find((p) => p.id === id) ?? null : null;
 
-  const handleNewTab = async () => {
+  const handleNewTab = async (incognito = false) => {
     const pick = mergedProxies.length > 0 ? mergedProxies[tabs.length % mergedProxies.length] : null;
     if (desktop && window.pcgxDesktop) {
       await window.pcgxDesktop.tabs.create({
         url: DEFAULT_URL,
         proxyId: pick?.id ?? null,
+        incognito,
         webrtcBlock: true,
         userAgent: USER_AGENT_PRESETS[0].value,
       });
     } else {
-      const id = `web-tab-${webTabSeqRef.current++}`;
+      const seq = webTabSeqRef.current++;
+      const id = `web-tab-${seq}`;
+      const partition = incognito ? `pcgx-incognito-${seq}` : `persist:pcgx-${id}`;
       setTabs((prev) => [
         ...prev,
         {
           id,
-          partition: `persist:pcgx-${id}`,
-          title: pick ? `${pick.countryName} — Tab ${tabs.length + 1}` : `Tab #${tabs.length + 1}`,
+          partition,
+          incognito,
+          title: incognito
+            ? `Ẩn danh #${tabs.length + 1}`
+            : pick
+              ? `${pick.countryName} — Tab ${tabs.length + 1}`
+              : `Tab #${tabs.length + 1}`,
           url: DEFAULT_URL,
           proxyId: pick?.id ?? null,
           webrtcBlock: true,
@@ -309,6 +327,9 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
         },
       ]);
       setActiveTabId(id);
+    }
+    if (incognito) {
+      onToast('Đã mở Tab Ẩn danh (RAM-only, không lưu Cookie/Cache ra đĩa)');
     }
   };
 
@@ -482,6 +503,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
         url: activeTab.url,
         profileKey: activeTab.partition,
         userAgent: activeTab.userAgent,
+        incognito: activeTab.incognito,
       });
       if (res.launched) {
         onToast(`Đã mở cửa sổ trình duyệt cô lập riêng cho Tab này (${activeTab.partition})`);
@@ -503,6 +525,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
       tabs: tabs.map((t) => ({
         url: t.url,
         proxyId: t.proxyId,
+        incognito: Boolean(t.incognito),
         webrtcBlock: t.webrtcBlock,
         userAgent: t.userAgent,
         autoRotateMinutes: t.autoRotateMinutes,
@@ -520,7 +543,8 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
     } else {
       const built: BrowserTabState[] = ws.tabs.map((t, idx) => ({
         id: `web-tab-ws-${Date.now()}-${idx}`,
-        partition: `persist:pcgx-ws-${idx + 1}`,
+        partition: t.incognito ? `pcgx-incognito-ws-${idx + 1}` : `persist:pcgx-ws-${idx + 1}`,
+        incognito: Boolean(t.incognito),
         title: `${ws.name} #${idx + 1}`,
         url: t.url,
         proxyId: t.proxyId,
@@ -553,16 +577,32 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
           const p = proxyById(t.proxyId);
           const isCurrent = t.id === activeTab?.id;
           const chipLabel = p
-            ? `${countryCodeToFlag(p.countryCode)} ${p.countryCode}${p.latencyMs != null ? ` ${p.latencyMs}ms` : ''}`
-            : '🌐 Direct';
+            ? `${countryCodeToFlag(p.countryCode)} ${p.countryCode}${p.latencyMs != null ? ` ${p.latencyMs}ms` : ''}${t.verifiedIp ? ' ✓' : ''}`
+            : `🌐 Direct${t.verifiedIp ? ' ✓' : ''}`;
           return (
             <div
               key={t.id}
               className={`browser-tab ${isCurrent ? 'active' : ''}`}
               onClick={() => void handleSelectTab(t.id)}
-              title={p ? `${p.protocol.toUpperCase()}://${p.host}:${p.port}` : 'Kết nối trực tiếp'}
+              title={
+                [
+                  p ? `${p.protocol.toUpperCase()}://${p.host}:${p.port}` : 'Kết nối trực tiếp',
+                  t.incognito ? 'Chế độ Ẩn danh (RAM-only)' : `Session: ${t.partition}`,
+                  t.verifiedIp ? `IP xác thực: ${t.verifiedIp}` : null,
+                ]
+                  .filter(Boolean)
+                  .join(' • ')
+              }
             >
-              <span className="browser-tab-proxy-chip mono">{chipLabel}</span>
+              {t.incognito && (
+                <EyeOff size={12} style={{ color: 'var(--warning)', flexShrink: 0 }} />
+              )}
+              <span
+                className="browser-tab-proxy-chip mono"
+                style={t.verifiedIp ? { borderColor: 'var(--success)', color: 'var(--success)' } : undefined}
+              >
+                {chipLabel}
+              </span>
               <span className="browser-tab-title">{t.title || t.url}</span>
               {tabs.length > 1 && (
                 <button
@@ -583,11 +623,23 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
           type="button"
           className="btn btn-sm"
           style={{ marginBottom: 5 }}
-          onClick={() => void handleNewTab()}
-          title="Mở Tab mới với Proxy độc lập"
+          onClick={() => void handleNewTab(false)}
+          title="Mở Tab mới với Proxy và kho Cookie độc lập"
         >
           <Plus size={13} />
           <span>Tab mới</span>
+        </button>
+
+        <button
+          id="btn-new-incognito-tab"
+          type="button"
+          className="btn btn-sm"
+          style={{ marginBottom: 5 }}
+          onClick={() => void handleNewTab(true)}
+          title="Mở Tab Ẩn danh (Incognito) — không lưu Cookie/Cache ra đĩa"
+        >
+          <EyeOff size={13} />
+          <span>Ẩn danh</span>
         </button>
 
         <div style={{ marginLeft: 'auto', display: 'flex', gap: 6, marginBottom: 5 }}>

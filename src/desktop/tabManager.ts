@@ -116,6 +116,7 @@ export class DesktopTabManager {
   async createTab(options: {
     url?: string;
     proxyId?: string | null;
+    incognito?: boolean;
     webrtcBlock?: boolean;
     userAgent?: string;
     autoRotateMinutes?: number;
@@ -123,7 +124,9 @@ export class DesktopTabManager {
   }): Promise<BrowserTabState> {
     const num = this.seq++;
     const id = `tab-${num}-${Date.now().toString(36)}`;
-    const partition = `persist:pcgx-tab-${num}`;
+    const incognito = Boolean(options.incognito);
+    // Omitting "persist:" creates an in-memory ephemeral Chromium partition (Incognito)
+    const partition = incognito ? `pcgx-incognito-${num}` : `persist:pcgx-tab-${num}`;
     const url = options.url?.trim() || 'https://whoer.net';
     const webrtcBlock = options.webrtcBlock ?? true;
     const userAgent = options.userAgent || USER_AGENT_PRESETS[0].value;
@@ -144,6 +147,7 @@ export class DesktopTabManager {
     const state: BrowserTabState = {
       id,
       partition,
+      incognito,
       title: 'Đang tải...',
       url,
       proxyId: options.proxyId ?? null,
@@ -420,6 +424,7 @@ export class DesktopTabManager {
       await this.createTab({
         url: item.url,
         proxyId: item.proxyId,
+        incognito: item.incognito,
         webrtcBlock: item.webrtcBlock,
         userAgent: item.userAgent,
         autoRotateMinutes: item.autoRotateMinutes,

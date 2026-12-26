@@ -23,12 +23,15 @@ async function bootstrapDesktop(): Promise<void> {
     runtimeMode: 'desktop',
   });
 
+  const iconPath = path.join(__dirname, '../../build-resources/icon.png');
+
   mainWindow = new BrowserWindow({
     width: 1380,
     height: 860,
     minWidth: 960,
     minHeight: 620,
     title: 'PCGX Proxy Manager',
+    icon: iconPath,
     backgroundColor: '#0c1017',
     autoHideMenuBar: true,
     webPreferences: {

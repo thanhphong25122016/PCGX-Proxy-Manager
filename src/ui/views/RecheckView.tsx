@@ -14,7 +14,8 @@ interface RecheckViewProps {
   recheckProgress: RecheckProgress;
   onRecheckProgressChange: (p: RecheckProgress) => void;
   refreshSignal: number;
-  initialScope?: 'stale' | 'favorites' | 'all' | 'adhoc';
+  initialScope?: 'stale' | 'favorites' | 'all' | 'ids' | 'adhoc';
+  activeTabProxyIds: string[];
   onToast: (msg: string, tone?: 'success' | 'warning' | 'danger') => void;
   onDataMutated: () => void;
 }
@@ -31,6 +32,7 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
   onRecheckProgressChange,
   refreshSignal,
   initialScope,
+  activeTabProxyIds,
   onToast,
   onDataMutated,
 }) => {
@@ -53,6 +55,21 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
       setCandidates([]);
       return;
     }
+    if (scope === 'ids') {
+      if (activeTabProxyIds.length === 0) {
+        setCandidates([]);
+        return;
+      }
+      setLoadingCandidates(true);
+      try {
+        const res = await api.listProxies({ status: 'ALL', limit: 1000 });
+        const wanted = new Set(activeTabProxyIds);
+        setCandidates(res.items.filter((p) => wanted.has(p.id)));
+      } finally {
+        setLoadingCandidates(false);
+      }
+      return;
+    }
     setLoadingCandidates(true);
     try {
       const res = await api.listProxies({
@@ -66,7 +83,7 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
     } finally {
       setLoadingCandidates(false);
     }
-  }, [scope, thresholdMinutes]);
+  }, [scope, thresholdMinutes, activeTabProxyIds]);
 
   useEffect(() => {
     void loadCandidates();
@@ -77,10 +94,15 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
       onToast('Vui lòng dán danh sách proxy cần test nhanh', 'warning');
       return;
     }
+    if (scope === 'ids' && activeTabProxyIds.length === 0) {
+      onToast('Hiện chưa có Tab trình duyệt nào đang gán Proxy', 'warning');
+      return;
+    }
     try {
       const p = await api.startRecheck({
         scope,
         staleThresholdMinutes: thresholdMinutes,
+        proxyIds: scope === 'ids' ? activeTabProxyIds : undefined,
         adhocText: scope === 'adhoc' ? adhocText : undefined,
         defaultProtocol: adhocProto,
         targetUrl,
@@ -122,7 +144,7 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
         <div>
           <h1 className="page-title">Tab Kiểm tra lại Proxy (Health Check & Stale Re-check)</h1>
           <p className="page-subtitle">
-            Chủ động kiểm tra lại những proxy đã lâu không sử dụng hoặc quá hạn kiểm tra, so sánh biến động độ trễ Trước/Sau và dọn sạch proxy chết.
+            Chủ động kiểm tra lại những proxy đã lâu không sử dụng, nhóm Yêu thích hoặc proxy đang gắn trên các Tab trình duyệt, so sánh biến động độ trễ Trước/Sau và dọn sạch proxy chết.
           </p>
         </div>
 
@@ -169,6 +191,9 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
             >
               <option value="stale">Proxy lâu chưa dùng / quá hạn kiểm tra</option>
               <option value="favorites">Toàn bộ nhóm Proxy Yêu thích (★)</option>
+              <option value="ids">
+                Proxy đang gắn trên các Tab trình duyệt ({activeTabProxyIds.length})
+              </option>
               <option value="all">Toàn bộ Kho Proxy</option>
               <option value="adhoc">Test nhanh danh sách tự dán (Ad-hoc)</option>
             </select>

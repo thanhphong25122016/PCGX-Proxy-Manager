@@ -29,6 +29,7 @@ export interface DesktopBridge {
     create: (opts: {
       url?: string;
       proxyId?: string | null;
+      incognito?: boolean;
       webrtcBlock?: boolean;
       userAgent?: string;
       autoRotateMinutes?: number;
@@ -280,6 +281,7 @@ export const api = {
     url: string;
     profileKey: string;
     userAgent?: string;
+    incognito?: boolean;
   }) =>
     apiFetch<{
       launched: boolean;

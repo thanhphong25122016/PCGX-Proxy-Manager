@@ -7,11 +7,12 @@ directories:
 files:
   - dist/**/*
   - package.json
-  - node_modules/sql.js/dist/sql-wasm.wasm
+  - build-resources/icon.png
 asarUnpack:
   - node_modules/sql.js/dist/sql-wasm.wasm
   - node_modules/geoip-lite/data/**/*
 win:
+  icon: build-resources/icon.ico
   target:
     - target: nsis
       arch:
@@ -27,11 +28,14 @@ nsis:
   createDesktopShortcut: true
   createStartMenuShortcut: true
   shortcutName: PCGX Proxy Manager
+  installerIcon: build-resources/icon.ico
+  uninstallerIcon: build-resources/icon.ico
   language: "1066"
   installerLanguages:
     - vi_VN
     - en_US
 linux:
+  icon: build-resources/icon.png
   target:
     - AppImage
   category: Network

@@ -36,6 +36,7 @@ interface DirectoryViewProps {
   onOpenImport: () => void;
   onEditProxy: (proxy: ProxyRecord) => void;
   onGoToHarvester: () => void;
+  onBulkRecheck: (proxyIds: string[]) => Promise<void> | void;
   onToast: (msg: string, tone?: 'success' | 'warning' | 'danger') => void;
   onDataMutated: () => void;
 }
@@ -46,6 +47,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
   onOpenImport,
   onEditProxy,
   onGoToHarvester,
+  onBulkRecheck,
   onToast,
   onDataMutated,
 }) => {
@@ -54,6 +56,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   const [selectedRegion, setSelectedRegion] = useState<RegionCode | 'ALL'>('ALL');
   const [selectedCountry, setSelectedCountry] = useState<string>('ALL');
@@ -92,12 +95,55 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
       setRegions(treeRes.regions);
       setProxies(listRes.items);
       setTotal(listRes.total);
+      setSelectedIds((prev) => {
+        if (prev.size === 0) return prev;
+        const valid = new Set(listRes.items.map((x) => x.id));
+        const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
+        return next.size === prev.size ? prev : next;
+      });
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Không thể tải danh sách proxy', 'danger');
     } finally {
       setLoading(false);
     }
   }, [activeFilter, onToast]);
+
+  const allSelected = proxies.length > 0 && selectedIds.size === proxies.length;
+
+  const toggleSelectRow = (id: string) => {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  };
+
+  const toggleSelectAll = () => {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(proxies.map((p) => p.id)));
+    }
+  };
+
+  const handleBulkFavorite = async () => {
+    const ids = Array.from(selectedIds);
+    await Promise.all(ids.map((id) => api.updateProxyMeta(id, { isFavorite: true })));
+    setSelectedIds(new Set());
+    onDataMutated();
+    await loadData();
+    onToast(`Đã thêm ${ids.length} proxy vào nhóm ★ Yêu thích`);
+  };
+
+  const handleBulkDelete = async () => {
+    const ids = Array.from(selectedIds);
+    await Promise.all(ids.map((id) => api.deleteProxy(id)));
+    setSelectedIds(new Set());
+    onDataMutated();
+    await loadData();
+    onToast(`Đã xóa ${ids.length} proxy đã chọn`);
+  };
 
   useEffect(() => {
     void loadData();
@@ -354,29 +400,65 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
         </div>
 
         <div className="sub-toolbar">
-          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-            <strong style={{ color: 'var(--text-primary)' }}>{breadcrumb}</strong>
-            <span>•</span>
-            <span className="mono">{loading ? 'Đang tải...' : `Hiển thị ${proxies.length} / ${total} proxy`}</span>
-          </div>
+          {selectedIds.size > 0 ? (
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', width: '100%', justifyContent: 'space-between' }}>
+              <strong style={{ color: 'var(--accent)' }}>Đã chọn {selectedIds.size} proxy</strong>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm btn-primary"
+                  onClick={() => {
+                    const ids = Array.from(selectedIds);
+                    setSelectedIds(new Set());
+                    void onBulkRecheck(ids);
+                  }}
+                >
+                  <RefreshCw size={12} />
+                  <span>Test hàng loạt ({selectedIds.size})</span>
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => void handleBulkFavorite()}>
+                  <Star size={12} />
+                  <span>★ Yêu thích</span>
+                </button>
+                <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleBulkDelete()}>
+                  <Trash2 size={12} />
+                  <span>Xóa</span>
+                </button>
+                <button type="button" className="btn btn-sm btn-ghost" onClick={() => setSelectedIds(new Set())}>
+                  Bỏ chọn
+                </button>
+              </div>
+            </div>
+          ) : (
+            <>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+                <strong style={{ color: 'var(--text-primary)' }}>{breadcrumb}</strong>
+                <span>•</span>
+                <span className="mono">{loading ? 'Đang tải...' : `Hiển thị ${proxies.length} / ${total} proxy`}</span>
+              </div>
 
-          <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-            <button type="button" className="btn btn-sm" onClick={() => void loadData()}>
-              <RefreshCw size={13} />
-              <span>Làm mới</span>
-            </button>
-            <button type="button" className="btn btn-sm" onClick={() => handleExport('txt')}>
-              <Download size={13} />
-              <span>Xuất TXT</span>
-            </button>
-            <button type="button" className="btn btn-sm" onClick={() => handleExport('csv')}>
-              <span>CSV</span>
-            </button>
-            <button type="button" className="btn btn-sm btn-primary" onClick={onOpenImport}>
-              <Plus size={13} />
-              <span>Nhập Proxy</span>
-            </button>
-          </div>
+              <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button type="button" className="btn btn-sm" onClick={() => void loadData()}>
+                  <RefreshCw size={13} />
+                  <span>Làm mới</span>
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => handleExport('txt')}>
+                  <Download size={13} />
+                  <span>Xuất TXT</span>
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => handleExport('csv')}>
+                  <span>CSV</span>
+                </button>
+                <button type="button" className="btn btn-sm" onClick={() => handleExport('json')}>
+                  <span>JSON</span>
+                </button>
+                <button type="button" className="btn btn-sm btn-primary" onClick={onOpenImport}>
+                  <Plus size={13} />
+                  <span>Nhập Proxy</span>
+                </button>
+              </div>
+            </>
+          )}
         </div>
 
         <div className="table-scroll">
@@ -402,7 +484,18 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th style={{ width: 30 }}>★</th>
+                  <th style={{ width: 52 }}>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                      <input
+                        type="checkbox"
+                        checked={allSelected}
+                        onChange={toggleSelectAll}
+                        aria-label="Chọn tất cả proxy"
+                        style={{ accentColor: 'var(--accent)', cursor: 'pointer' }}
+                      />
+                      <span>★</span>
+                    </div>
+                  </th>
                   <th>Proxy</th>
                   <th>Loại</th>
                   <th>Vị trí</th>
@@ -418,14 +511,23 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                   return (
                     <tr key={p.id}>
                       <td>
-                        <button
-                          type="button"
-                          className={`star-btn ${p.isFavorite ? 'is-fav' : ''}`}
-                          onClick={() => void handleToggleFavorite(p)}
-                          title={p.isFavorite ? 'Bỏ yêu thích' : 'Lưu vào Yêu thích'}
-                        >
-                          <Star size={14} fill={p.isFavorite ? 'currentColor' : 'none'} />
-                        </button>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                          <input
+                            type="checkbox"
+                            checked={selectedIds.has(p.id)}
+                            onChange={() => toggleSelectRow(p.id)}
+                            aria-label={`Chọn ${p.host}:${p.port}`}
+                            style={{ accentColor: 'var(--accent)', cursor: 'pointer' }}
+                          />
+                          <button
+                            type="button"
+                            className={`star-btn ${p.isFavorite ? 'is-fav' : ''}`}
+                            onClick={() => void handleToggleFavorite(p)}
+                            title={p.isFavorite ? 'Bỏ yêu thích' : 'Lưu vào Yêu thích'}
+                          >
+                            <Star size={14} fill={p.isFavorite ? 'currentColor' : 'none'} />
+                          </button>
+                        </div>
                       </td>
                       <td>
                         <div className="mono" style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>
