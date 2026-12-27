@@ -51,7 +51,7 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
         run: |
           $tag = $env:GITHUB_REF_NAME
-          $assets = Get-ChildItem -Path release -Include *.exe,*.blockmap -Recurse | Select-Object -ExpandProperty FullName
+          $assets = @(Get-ChildItem -Path "release\*.exe","release\*.blockmap" -File -ErrorAction SilentlyContinue | Select-Object -ExpandProperty FullName)
           if (-not $assets) {
             Write-Error "No Windows release binaries found in release/"
             exit 1
