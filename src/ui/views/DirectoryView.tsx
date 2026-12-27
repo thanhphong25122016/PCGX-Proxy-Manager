@@ -8,16 +8,21 @@ import {
   Plus,
   RefreshCw,
   Search,
+  Server,
   Star,
   Trash2,
+  Zap,
 } from 'lucide-react';
 import {
   AnonymityLevel,
+  BenchmarkProgress,
   GeoRegionBucket,
+  IpType,
   ProxyFilterQuery,
   ProxyProtocol,
   ProxyRecord,
   ProxyStatus,
+  QualityGrade,
   RegionCode,
 } from '../../shared/types';
 import { REGION_LABELS, countryCodeToFlag } from '../../shared/regions';
@@ -25,14 +30,27 @@ import { formatProxyUrl } from '../../shared/parser';
 import { api } from '../lib/api';
 import {
   formatAnonymityLabel,
+  formatIpTypeLabel,
   formatRelativeTime,
+  formatSpeed,
   getPingColor,
   getStalenessBadge,
 } from '../lib/format';
 
+export interface DirectoryPreset {
+  region?: RegionCode | 'ALL';
+  grade?: 'ALL' | 'SA' | QualityGrade;
+  ipType?: IpType | 'ALL';
+  seq: number;
+}
+
 interface DirectoryViewProps {
   refreshSignal: number;
+  preset?: DirectoryPreset | null;
+  benchmarkProgress?: BenchmarkProgress | null;
   onOpenInBrowserTab: (proxy: ProxyRecord) => void;
+  onPinToGateway: (proxy: ProxyRecord) => void;
+  onStartBenchmark: (proxyIds?: string[]) => void;
   onOpenImport: () => void;
   onEditProxy: (proxy: ProxyRecord) => void;
   onGoToHarvester: () => void;
@@ -43,7 +61,11 @@ interface DirectoryViewProps {
 
 export const DirectoryView: React.FC<DirectoryViewProps> = ({
   refreshSignal,
+  preset,
+  benchmarkProgress,
   onOpenInBrowserTab,
+  onPinToGateway,
+  onStartBenchmark,
   onOpenImport,
   onEditProxy,
   onGoToHarvester,
@@ -56,6 +78,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
   const [total, setTotal] = useState(0);
   const [loading, setLoading] = useState(true);
   const [testingId, setTestingId] = useState<string | null>(null);
+  const [benchmarkingId, setBenchmarkingId] = useState<string | null>(null);
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
 
   const [selectedRegion, setSelectedRegion] = useState<RegionCode | 'ALL'>('ALL');
@@ -64,9 +87,22 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
   const [protocol, setProtocol] = useState<ProxyProtocol | 'ALL'>('ALL');
   const [anonymity, setAnonymity] = useState<AnonymityLevel | 'ALL'>('ALL');
   const [status, setStatus] = useState<ProxyStatus | 'ALL'>('alive');
+  const [grade, setGrade] = useState<'ALL' | 'SA' | QualityGrade>('ALL');
+  const [ipType, setIpType] = useState<IpType | 'ALL'>('ALL');
+  const [siteKey, setSiteKey] = useState<string>('');
   const [maxLatencyMs, setMaxLatencyMs] = useState<number>(0);
   const [httpsOnly, setHttpsOnly] = useState(false);
-  const [sortBy, setSortBy] = useState<ProxyFilterQuery['sortBy']>('latency');
+  const [sortBy, setSortBy] = useState<ProxyFilterQuery['sortBy']>('quality');
+
+  useEffect(() => {
+    if (!preset) return;
+    if (preset.region !== undefined) {
+      setSelectedRegion(preset.region);
+      setSelectedCountry('ALL');
+    }
+    if (preset.grade !== undefined) setGrade(preset.grade);
+    if (preset.ipType !== undefined) setIpType(preset.ipType);
+  }, [preset?.seq]);
 
   const activeFilter: ProxyFilterQuery = useMemo(
     () => ({
@@ -75,14 +111,30 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
       protocol,
       anonymity,
       status,
+      grade,
+      ipType,
+      siteKey: siteKey || undefined,
       maxLatencyMs: maxLatencyMs || undefined,
       httpsOnly: httpsOnly || undefined,
       search: search.trim() || undefined,
       sortBy,
-      sortDir: sortBy === 'uptime' ? 'desc' : 'asc',
+      sortDir: sortBy === 'quality' || sortBy === 'speed' || sortBy === 'uptime' ? 'desc' : 'asc',
       limit: 500,
     }),
-    [selectedRegion, selectedCountry, protocol, anonymity, status, maxLatencyMs, httpsOnly, search, sortBy],
+    [
+      selectedRegion,
+      selectedCountry,
+      protocol,
+      anonymity,
+      status,
+      grade,
+      ipType,
+      siteKey,
+      maxLatencyMs,
+      httpsOnly,
+      search,
+      sortBy,
+    ],
   );
 
   const loadData = useCallback(async () => {
@@ -172,7 +224,10 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
     try {
       const res = await api.updateProxyMeta(proxy.id, {
         isFavorite: !proxy.isFavorite,
-        alias: !proxy.isFavorite && !proxy.alias ? `${proxy.countryName} ${proxy.protocol.toUpperCase()}` : proxy.alias,
+        alias:
+          !proxy.isFavorite && !proxy.alias
+            ? `${proxy.countryName} ${proxy.protocol.toUpperCase()}`
+            : proxy.alias,
       });
       setProxies((prev) => prev.map((p) => (p.id === proxy.id ? res.proxy : p)));
       onDataMutated();
@@ -210,6 +265,23 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
     }
   };
 
+  const handleBenchmarkOne = async (proxy: ProxyRecord) => {
+    setBenchmarkingId(proxy.id);
+    try {
+      const res = await api.benchmarkSingleProxy(proxy.id);
+      setProxies((prev) => prev.map((p) => (p.id === proxy.id ? res.proxy : p)));
+      onDataMutated();
+      onToast(
+        `Đo xong ${proxy.host}:${proxy.port} — Hạng ${res.proxy.qualityGrade} (${res.proxy.qualityScore}đ) • ${formatSpeed(res.proxy.speedKbps)}`,
+        'success',
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Lỗi đo tốc độ & ma trận', 'danger');
+    } finally {
+      setBenchmarkingId(null);
+    }
+  };
+
   const handleCopy = (proxy: ProxyRecord) => {
     const formatted = formatProxyUrl(proxy);
     navigator.clipboard?.writeText(formatted).catch(() => {});
@@ -233,12 +305,18 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
     window.open(url, '_blank');
   };
 
+  const resetQuickChips = () => {
+    setGrade('ALL');
+    setIpType('ALL');
+    setSiteKey('');
+  };
+
   return (
     <section id="view-directory" className="split-view">
       {/* Left Region -> Country Tree */}
       <aside className="geo-sidebar">
         <div className="geo-sidebar-header">
-          <span className="geo-sidebar-title">Khu vực & Quốc gia</span>
+          <span className="geo-sidebar-title">Khu vực &amp; Quốc gia</span>
           {(selectedRegion !== 'ALL' || selectedCountry !== 'ALL') && (
             <button
               type="button"
@@ -315,93 +393,152 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
 
       {/* Main Proxy Table */}
       <div className="directory-main">
-        <div className="filter-toolbar">
-          <div className="search-box">
-            <Search size={14} className="search-icon" />
-            <input
-              id="directory-search"
-              className="input"
-              type="text"
-              placeholder="Tìm IP, cổng, quốc gia, thành phố, nhà mạng, nhãn..."
-              value={search}
-              onChange={(e) => setSearch(e.target.value)}
-            />
+        <div className="filter-toolbar" style={{ flexDirection: 'column', alignItems: 'stretch', gap: 7 }}>
+          <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 6 }}>
+            <div className="search-box" style={{ flex: 1, minWidth: 180 }}>
+              <Search size={14} className="search-icon" />
+              <input
+                id="directory-search"
+                className="input"
+                type="text"
+                placeholder="Tìm IP, cổng, quốc gia, nhà mạng, nhãn..."
+                value={search}
+                onChange={(e) => setSearch(e.target.value)}
+              />
+            </div>
+
+            <select
+              id="directory-protocol"
+              className="select"
+              value={protocol}
+              onChange={(e) => setProtocol(e.target.value as ProxyProtocol | 'ALL')}
+            >
+              <option value="ALL">Giao thức</option>
+              <option value="socks5">SOCKS5</option>
+              <option value="socks4">SOCKS4</option>
+              <option value="https">HTTPS</option>
+              <option value="http">HTTP</option>
+            </select>
+
+            <select
+              id="directory-anon"
+              className="select"
+              value={anonymity}
+              onChange={(e) => setAnonymity(e.target.value as AnonymityLevel | 'ALL')}
+            >
+              <option value="ALL">Ẩn danh</option>
+              <option value="elite">Elite</option>
+              <option value="anonymous">Anonymous</option>
+              <option value="transparent">Transparent</option>
+            </select>
+
+            <select
+              id="directory-status"
+              className="select"
+              value={status}
+              onChange={(e) => setStatus(e.target.value as ProxyStatus | 'ALL')}
+            >
+              <option value="alive">Chỉ Sống</option>
+              <option value="ALL">Mọi trạng thái</option>
+              <option value="dead">Ngừng hoạt động</option>
+              <option value="unchecked">Chưa test</option>
+            </select>
+
+            <select
+              id="directory-ping"
+              className="select"
+              value={maxLatencyMs}
+              onChange={(e) => setMaxLatencyMs(Number(e.target.value))}
+            >
+              <option value={0}>Ping: Mọi mức</option>
+              <option value={200}>&lt; 200 ms</option>
+              <option value={500}>&lt; 500 ms</option>
+              <option value={1000}>&lt; 1000 ms</option>
+            </select>
+
+            <select
+              id="directory-sort"
+              className="select"
+              value={sortBy}
+              onChange={(e) => setSortBy(e.target.value as ProxyFilterQuery['sortBy'])}
+            >
+              <option value="quality">Xếp: Điểm S→C</option>
+              <option value="speed">Xếp: Tốc độ cao</option>
+              <option value="latency">Xếp: Ping thấp</option>
+              <option value="uptime">Xếp: Uptime cao</option>
+              <option value="lastChecked">Xếp: Mới kiểm tra</option>
+              <option value="country">Xếp: Quốc gia</option>
+            </select>
+
+            <label className="checkbox-label">
+              <input
+                type="checkbox"
+                checked={httpsOnly}
+                onChange={(e) => setHttpsOnly(e.target.checked)}
+              />
+              <span>SSL</span>
+            </label>
           </div>
 
-          <select
-            id="directory-protocol"
-            className="select"
-            value={protocol}
-            onChange={(e) => setProtocol(e.target.value as ProxyProtocol | 'ALL')}
-          >
-            <option value="ALL">Giao thức: Tất cả</option>
-            <option value="socks5">SOCKS5</option>
-            <option value="socks4">SOCKS4</option>
-            <option value="https">HTTPS</option>
-            <option value="http">HTTP</option>
-          </select>
-
-          <select
-            id="directory-anon"
-            className="select"
-            value={anonymity}
-            onChange={(e) => setAnonymity(e.target.value as AnonymityLevel | 'ALL')}
-          >
-            <option value="ALL">Ẩn danh: Tất cả</option>
-            <option value="elite">Elite (Cao nhất)</option>
-            <option value="anonymous">Anonymous</option>
-            <option value="transparent">Transparent</option>
-          </select>
-
-          <select
-            id="directory-status"
-            className="select"
-            value={status}
-            onChange={(e) => setStatus(e.target.value as ProxyStatus | 'ALL')}
-          >
-            <option value="alive">Chỉ Proxy Sống</option>
-            <option value="ALL">Mọi trạng thái</option>
-            <option value="dead">Ngừng hoạt động</option>
-            <option value="unchecked">Chưa kiểm tra</option>
-          </select>
-
-          <select
-            id="directory-ping"
-            className="select"
-            value={maxLatencyMs}
-            onChange={(e) => setMaxLatencyMs(Number(e.target.value))}
-          >
-            <option value={0}>Ping: Mọi mức</option>
-            <option value={200}>Ping &lt; 200 ms</option>
-            <option value={500}>Ping &lt; 500 ms</option>
-            <option value={1000}>Ping &lt; 1000 ms</option>
-          </select>
-
-          <select
-            id="directory-sort"
-            className="select"
-            value={sortBy}
-            onChange={(e) => setSortBy(e.target.value as ProxyFilterQuery['sortBy'])}
-          >
-            <option value="latency">Sắp xếp: Ping thấp nhất</option>
-            <option value="uptime">Sắp xếp: Uptime cao nhất</option>
-            <option value="lastChecked">Sắp xếp: Kiểm tra gần nhất</option>
-            <option value="country">Sắp xếp: Quốc gia</option>
-          </select>
-
-          <label className="checkbox-label">
-            <input
-              type="checkbox"
-              checked={httpsOnly}
-              onChange={(e) => setHttpsOnly(e.target.checked)}
-            />
-            <span>Hỗ trợ HTTPS</span>
-          </label>
+          {/* Quick Intelligence Filter Chips */}
+          <div className="chip-row">
+            <button
+              type="button"
+              className={`filter-chip ${grade === 'ALL' && ipType === 'ALL' && !siteKey ? 'active' : ''}`}
+              onClick={resetQuickChips}
+            >
+              Tất cả
+            </button>
+            <button
+              type="button"
+              className={`filter-chip ${grade === 'SA' ? 'active' : ''}`}
+              onClick={() => setGrade((prev) => (prev === 'SA' ? 'ALL' : 'SA'))}
+            >
+              Chỉ Hạng S &amp; A
+            </button>
+            <button
+              type="button"
+              className={`filter-chip ${ipType === 'isp' ? 'active' : ''}`}
+              onClick={() => setIpType((prev) => (prev === 'isp' ? 'ALL' : 'isp'))}
+            >
+              IP Dân cư / ISP
+            </button>
+            <button
+              type="button"
+              className={`filter-chip ${siteKey === 'google' ? 'active' : ''}`}
+              onClick={() => setSiteKey((prev) => (prev === 'google' ? '' : 'google'))}
+            >
+              Mở khóa Google ✓
+            </button>
+            <button
+              type="button"
+              className={`filter-chip ${siteKey === 'cloudflare' ? 'active' : ''}`}
+              onClick={() => setSiteKey((prev) => (prev === 'cloudflare' ? '' : 'cloudflare'))}
+            >
+              Mở khóa CF ✓
+            </button>
+            <button
+              type="button"
+              className={`filter-chip ${siteKey === 'youtube' ? 'active' : ''}`}
+              onClick={() => setSiteKey((prev) => (prev === 'youtube' ? '' : 'youtube'))}
+            >
+              Mở khóa YouTube ✓
+            </button>
+          </div>
         </div>
 
         <div className="sub-toolbar">
           {selectedIds.size > 0 ? (
-            <div style={{ display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', width: '100%', justifyContent: 'space-between' }}>
+            <div
+              style={{
+                display: 'flex',
+                alignItems: 'center',
+                gap: 8,
+                flexWrap: 'wrap',
+                width: '100%',
+                justifyContent: 'space-between',
+              }}
+            >
               <strong style={{ color: 'var(--accent)' }}>Đã chọn {selectedIds.size} proxy</strong>
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
                 <button
@@ -414,7 +551,19 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                   }}
                 >
                   <RefreshCw size={12} />
-                  <span>Test hàng loạt ({selectedIds.size})</span>
+                  <span>Test ({selectedIds.size})</span>
+                </button>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => {
+                    const ids = Array.from(selectedIds);
+                    setSelectedIds(new Set());
+                    onStartBenchmark(ids);
+                  }}
+                >
+                  <Zap size={12} />
+                  <span>Đo Tốc độ &amp; Ma trận</span>
                 </button>
                 <button type="button" className="btn btn-sm" onClick={() => void handleBulkFavorite()}>
                   <Star size={12} />
@@ -434,17 +583,32 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
               <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
                 <strong style={{ color: 'var(--text-primary)' }}>{breadcrumb}</strong>
                 <span>•</span>
-                <span className="mono">{loading ? 'Đang tải...' : `Hiển thị ${proxies.length} / ${total} proxy`}</span>
+                <span className="mono">
+                  {loading ? 'Đang tải...' : `${proxies.length} / ${total} proxy`}
+                </span>
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                <button
+                  type="button"
+                  className="btn btn-sm"
+                  onClick={() => onStartBenchmark()}
+                  disabled={benchmarkProgress?.running}
+                  title="Đo băng thông tải thực & kiểm tra mở khóa Google / Cloudflare / YouTube cho các proxy sống"
+                >
+                  <Zap size={13} />
+                  <span>
+                    {benchmarkProgress?.running
+                      ? `Đang đo (${benchmarkProgress.completed}/${benchmarkProgress.total})`
+                      : 'Đo Tốc độ & Ma trận'}
+                  </span>
+                </button>
                 <button type="button" className="btn btn-sm" onClick={() => void loadData()}>
                   <RefreshCw size={13} />
-                  <span>Làm mới</span>
                 </button>
                 <button type="button" className="btn btn-sm" onClick={() => handleExport('txt')}>
                   <Download size={13} />
-                  <span>Xuất TXT</span>
+                  <span>TXT</span>
                 </button>
                 <button type="button" className="btn btn-sm" onClick={() => handleExport('csv')}>
                   <span>CSV</span>
@@ -454,7 +618,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                 </button>
                 <button type="button" className="btn btn-sm btn-primary" onClick={onOpenImport}>
                   <Plus size={13} />
-                  <span>Nhập Proxy</span>
+                  <span>Nhập</span>
                 </button>
               </div>
             </>
@@ -469,11 +633,11 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                 Chưa có proxy phù hợp trong Kho
               </div>
               <p style={{ margin: 0, maxWidth: 420 }}>
-                Bấm <strong>Dò tìm & Test ngay</strong> để tự động thu thập hàng trăm proxy miễn phí từ Internet và kiểm thử sống/chết trực tiếp, hoặc nhập danh sách thủ công.
+                Bấm <strong>Dò tìm &amp; Test ngay</strong> để tự động thu thập hàng trăm proxy miễn phí từ Internet và kiểm thử sống/chết trực tiếp, hoặc điều chỉnh bộ lọc.
               </p>
               <div style={{ display: 'flex', gap: 8, marginTop: 4 }}>
                 <button type="button" className="btn btn-primary" onClick={onGoToHarvester}>
-                  Mở phân hệ Dò tìm & Test
+                  Mở phân hệ Dò tìm &amp; Test
                 </button>
                 <button type="button" className="btn" onClick={onOpenImport}>
                   Nhập Proxy thủ công
@@ -484,8 +648,8 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
             <table className="data-table">
               <thead>
                 <tr>
-                  <th style={{ width: 52 }}>
-                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 6 }}>
+                  <th style={{ width: 46 }}>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
                       <input
                         type="checkbox"
                         checked={allSelected}
@@ -497,21 +661,21 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                     </div>
                   </th>
                   <th>Proxy</th>
-                  <th>Loại</th>
+                  <th>Hạng / Loại</th>
                   <th>Vị trí</th>
-                  <th>Ẩn danh</th>
-                  <th>Ping</th>
-                  <th>Kiểm tra</th>
+                  <th>Ping / Tốc độ</th>
+                  <th>Ma trận</th>
                   <th style={{ textAlign: 'right' }}>Thao tác</th>
                 </tr>
               </thead>
               <tbody>
                 {proxies.map((p) => {
                   const stale = getStalenessBadge(p);
+                  const matrixEntries = Object.entries(p.siteMatrix ?? {});
                   return (
                     <tr key={p.id}>
                       <td>
-                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                        <div style={{ display: 'inline-flex', alignItems: 'center', gap: 3 }}>
                           <input
                             type="checkbox"
                             checked={selectedIds.has(p.id)}
@@ -530,74 +694,112 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                         </div>
                       </td>
                       <td>
-                        <div className="mono" style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>
-                          {p.host}:{p.port}
-                          {p.username && (
-                            <span className="badge badge-accent" style={{ marginLeft: 5 }}>
-                              Auth
+                        <div className="mono" style={{ fontWeight: 500, whiteSpace: 'nowrap', display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <span>{p.host}:{p.port}</span>
+                          {p.ipType && p.ipType !== 'unknown' && (
+                            <span
+                              className={`iptype-tag ${p.ipType === 'isp' ? 'iptype-isp' : 'iptype-dc'}`}
+                              title={p.ipType === 'isp' ? 'IP Dân cư / Nhà mạng (ISP)' : 'IP Datacenter / Cloud'}
+                            >
+                              {formatIpTypeLabel(p.ipType)}
                             </span>
                           )}
+                          {p.username && <span className="badge badge-accent">Auth</span>}
                         </div>
                         <div
                           style={{
                             fontSize: 11,
                             color: 'var(--text-muted)',
-                            maxWidth: 165,
+                            maxWidth: 140,
                             overflow: 'hidden',
                             textOverflow: 'ellipsis',
                             whiteSpace: 'nowrap',
                           }}
+                          title={`${p.isp || ''} • ${formatAnonymityLabel(p.anonymity)} • ${formatRelativeTime(p.lastCheckedAt)}`}
                         >
+                          <span className={`dot dot-${stale.tone}`} style={{ marginRight: 5 }} />
                           {p.alias ? `${p.alias} • ` : ''}
-                          {p.isp || (p.sources.length > 0 ? p.sources[0] : 'Thủ công')}
+                          {p.isp || formatAnonymityLabel(p.anonymity)}
                         </div>
-                      </td>
-                      <td>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
-                          <span className="badge mono">{p.protocol.toUpperCase()}</span>
-                          {p.supportsHttps && <span className="badge badge-success">SSL</span>}
-                        </div>
-                      </td>
-                      <td>
-                        <div style={{ fontWeight: 500, whiteSpace: 'nowrap' }}>
-                          {countryCodeToFlag(p.countryCode)} {p.countryName}
-                          {p.city && (
-                            <span style={{ fontWeight: 400, color: 'var(--text-muted)' }}>
-                              {' '}
-                              ({p.city})
-                            </span>
-                          )}
-                        </div>
-                        <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>
-                          {REGION_LABELS[p.region]}
-                        </div>
-                      </td>
-                      <td>
-                        <span
-                          className={`badge ${
-                            p.anonymity === 'elite'
-                              ? 'badge-success'
-                              : p.anonymity === 'transparent'
-                                ? 'badge-warning'
-                                : ''
-                          }`}
-                        >
-                          {formatAnonymityLabel(p.anonymity)}
-                        </span>
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>
-                        <span
+                        <div style={{ display: 'flex', alignItems: 'center', gap: 4 }}>
+                          <span
+                            className={`grade-badge grade-${p.qualityGrade}`}
+                            title={`Điểm chất lượng: ${p.qualityScore}/100`}
+                          >
+                            {p.qualityGrade} {p.qualityScore}
+                          </span>
+                          <span className="badge mono">{p.protocol.toUpperCase()}</span>
+                        </div>
+                        <div style={{ fontSize: 10.5, color: 'var(--text-muted)', marginTop: 2 }}>
+                          {formatAnonymityLabel(p.anonymity)}
+                          {p.supportsHttps ? ' • SSL' : ''}
+                        </div>
+                      </td>
+                      <td>
+                        <div style={{ fontWeight: 500, whiteSpace: 'nowrap', maxWidth: 118, overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                          {countryCodeToFlag(p.countryCode)} {p.countryName}
+                        </div>
+                        <div
+                          style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap', maxWidth: 118, overflow: 'hidden', textOverflow: 'ellipsis' }}
+                          title={REGION_LABELS[p.region]}
+                        >
+                          {p.city ? `${p.city} • ${p.region}` : p.region}
+                        </div>
+                      </td>
+                      <td style={{ whiteSpace: 'nowrap' }}>
+                        <div
                           className="mono"
                           style={{ fontWeight: 600, color: getPingColor(p.latencyMs) }}
                         >
                           {p.latencyMs != null ? `${p.latencyMs}ms` : '—'}
-                        </span>
+                        </div>
+                        <div className="mono" style={{ fontSize: 11, color: 'var(--text-secondary)' }}>
+                          {formatSpeed(p.speedKbps)}
+                        </div>
                       </td>
                       <td style={{ whiteSpace: 'nowrap' }}>
-                        <div style={{ display: 'flex', alignItems: 'center', gap: 5 }}>
-                          <span className={`dot dot-${stale.tone}`} />
-                          <span>{formatRelativeTime(p.lastCheckedAt)}</span>
-                        </div>
+                        {matrixEntries.length > 0 ? (
+                          <div
+                            className="matrix-strip"
+                            style={{ cursor: 'pointer' }}
+                            onClick={() => void handleBenchmarkOne(p)}
+                            title="Bấm để đo lại tốc độ & ma trận website đích"
+                          >
+                            {matrixEntries.slice(0, 3).map(([k, ok]) => {
+                              const shortLabel =
+                                k === 'google'
+                                  ? 'G'
+                                  : k === 'cloudflare'
+                                    ? 'CF'
+                                    : k === 'youtube'
+                                      ? 'YT'
+                                      : k.slice(0, 2).toUpperCase();
+                              return (
+                                <span
+                                  key={k}
+                                  className={`matrix-pill ${ok ? 'ok' : 'fail'}`}
+                                  title={`${k}: ${ok ? 'Truy cập OK' : 'Bị chặn / Lỗi'}`}
+                                >
+                                  {shortLabel}
+                                  {ok ? '✓' : '×'}
+                                </span>
+                              );
+                            })}
+                          </div>
+                        ) : (
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-ghost"
+                            style={{ padding: '2px 5px', fontSize: 11 }}
+                            onClick={() => void handleBenchmarkOne(p)}
+                            disabled={benchmarkingId === p.id}
+                            title="Đo tốc độ & kiểm tra mở khóa web đích"
+                          >
+                            <Zap size={11} /> {benchmarkingId === p.id ? '...' : 'Đo'}
+                          </button>
+                        )}
                       </td>
                       <td style={{ textAlign: 'right' }}>
                         <div className="row-actions">
@@ -606,9 +808,17 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                             className="btn btn-sm btn-icon"
                             onClick={() => void handleTestOne(p)}
                             disabled={testingId === p.id}
-                            title="Kiểm tra lại proxy này ngay"
+                            title="Kiểm tra lại sống/chết"
                           >
                             <RefreshCw size={12} className={testingId === p.id ? 'pulse-live' : ''} />
+                          </button>
+                          <button
+                            type="button"
+                            className="btn btn-sm btn-icon"
+                            onClick={() => onPinToGateway(p)}
+                            title="Ghim làm đầu ra Local Proxy Gateway (:10808)"
+                          >
+                            <Server size={12} />
                           </button>
                           <button
                             type="button"
@@ -629,12 +839,12 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                           <button
                             type="button"
                             className="btn btn-sm btn-primary"
-                            style={{ padding: '4px 7px', fontSize: 11.5 }}
+                            style={{ padding: '3px 6px', fontSize: 11 }}
                             onClick={() => onOpenInBrowserTab(p)}
                             title="Mở Tab trình duyệt mới gắn riêng Proxy này"
                           >
-                            <span>Mở Tab</span>
-                            <ExternalLink size={11} />
+                            <span>Tab</span>
+                            <ExternalLink size={10} />
                           </button>
                           <button
                             type="button"

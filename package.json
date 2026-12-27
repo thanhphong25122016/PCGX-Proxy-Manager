@@ -1,7 +1,7 @@
 {
   "name": "pcgx-proxy-manager",
-  "version": "1.0.0",
-  "description": "PCGX Proxy Manager — Free Proxy Harvester, Multi-Stage Verifier, GeoIP Regional Classifier, Favorites, Stale Health Checker, and Multi-Tab Per-Proxy Isolated Browser (Windows Desktop & Web).",
+  "version": "2.0.0",
+  "description": "PCGX Proxy Manager v2.0 — Pro Proxy Intelligence (Quality S/A/B/C, Bandwidth, Site Matrix), Local HTTP/SOCKS5 Proxy Gateway & Windows System Proxy, Multi-Tab Split-View Browser with Geo-Sync & Cookie Manager, Command Dashboard, and System Tray (Windows Desktop & Web).",
   "author": "PCGX",
   "license": "MIT",
   "main": "dist/desktop/main.js",

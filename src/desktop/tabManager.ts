@@ -1,27 +1,41 @@
-import { BaseWindow, WebContentsView, session } from 'electron';
+import { BaseWindow, CookiesSetDetails, WebContentsView, session } from 'electron';
 import { ProxyManagerEngine } from '../core/engine';
 import { requestViaProxy } from '../core/tester/proxyClient';
 import { detectRealPublicIp } from '../core/tester/verifier';
+import { getGeoFingerprint } from '../shared/geoFingerprint';
+import { countryCodeToFlag } from '../shared/regions';
 import {
+  BrowserCookieItem,
   BrowserTabState,
   BrowserWorkspaceTab,
   ProxyRecord,
   USER_AGENT_PRESETS,
 } from '../shared/types';
-import { countryCodeToFlag } from '../shared/regions';
 
 interface ManagedTab {
   state: BrowserTabState;
   view: WebContentsView;
   rotateTimer: NodeJS.Timeout | null;
+  acceptLanguageHeader: string | null;
 }
 
-export interface ViewportBounds {
+export interface ViewportRect {
   x: number;
   y: number;
   width: number;
   height: number;
+}
+
+export interface ViewportBounds extends ViewportRect {
   visible: boolean;
+}
+
+export interface SplitViewportBounds {
+  visible: boolean;
+  primaryTabId: string | null;
+  secondaryTabId: string | null;
+  left: ViewportRect;
+  right: ViewportRect | null;
 }
 
 export class DesktopTabManager {
@@ -32,9 +46,10 @@ export class DesktopTabManager {
   private tabs = new Map<string, ManagedTab>();
   private tabOrder: string[] = [];
   private activeTabId: string | null = null;
-  private attachedView: WebContentsView | null = null;
+  private attachedViews = new Set<WebContentsView>();
   private seq = 1;
   private bounds: ViewportBounds = { x: 0, y: 0, width: 0, height: 0, visible: false };
+  private splitBounds: SplitViewportBounds | null = null;
 
   constructor(
     window: BaseWindow,
@@ -72,6 +87,46 @@ export class DesktopTabManager {
     return `${scheme}://${proxy.host}:${proxy.port}`;
   }
 
+  private async applyGeoSync(entry: ManagedTab, proxy: ProxyRecord | null): Promise<void> {
+    const wc = entry.view.webContents;
+    if (!entry.state.geoSync || !proxy || proxy.countryCode === 'XX') {
+      entry.acceptLanguageHeader = null;
+      entry.state.syncedTimezone = null;
+      entry.state.syncedLocale = null;
+      try {
+        if (wc.debugger.isAttached()) {
+          await wc.debugger.sendCommand('Emulation.setTimezoneOverride', { timezoneId: '' }).catch(() => {});
+          await wc.debugger.sendCommand('Emulation.setLocaleOverride', { locale: '' }).catch(() => {});
+          wc.debugger.detach();
+        }
+      } catch {
+        // ignore CDP cleanup errors
+      }
+      return;
+    }
+
+    const fp = getGeoFingerprint(proxy.countryCode);
+    entry.acceptLanguageHeader = fp.acceptLanguage;
+    entry.state.syncedTimezone = fp.timezone;
+    entry.state.syncedLocale = fp.locale;
+
+    try {
+      if (!wc.debugger.isAttached()) {
+        wc.debugger.attach('1.3');
+      }
+      await wc.debugger.sendCommand('Emulation.setTimezoneOverride', {
+        timezoneId: fp.timezone,
+      });
+      await wc.debugger
+        .sendCommand('Emulation.setLocaleOverride', {
+          locale: fp.locale,
+        })
+        .catch(() => {});
+    } catch {
+      // CDP emulation unavailable on some pages; Accept-Language header still active
+    }
+  }
+
   private async applyProxyToTab(entry: ManagedTab, proxyId: string | null): Promise<void> {
     const proxy = proxyId ? this.engine.db.getProxyById(proxyId) : null;
     entry.state.proxyId = proxy ? proxy.id : null;
@@ -92,6 +147,8 @@ export class DesktopTabManager {
     } else {
       await tabSession.setProxy({ mode: 'direct' });
     }
+
+    await this.applyGeoSync(entry, proxy);
 
     try {
       await tabSession.closeAllConnections();
@@ -117,6 +174,7 @@ export class DesktopTabManager {
     url?: string;
     proxyId?: string | null;
     incognito?: boolean;
+    geoSync?: boolean;
     webrtcBlock?: boolean;
     userAgent?: string;
     autoRotateMinutes?: number;
@@ -125,6 +183,7 @@ export class DesktopTabManager {
     const num = this.seq++;
     const id = `tab-${num}-${Date.now().toString(36)}`;
     const incognito = Boolean(options.incognito);
+    const geoSync = options.geoSync ?? true;
     // Omitting "persist:" creates an in-memory ephemeral Chromium partition (Incognito)
     const partition = incognito ? `pcgx-incognito-${num}` : `persist:pcgx-tab-${num}`;
     const url = options.url?.trim() || 'https://whoer.net';
@@ -148,6 +207,9 @@ export class DesktopTabManager {
       id,
       partition,
       incognito,
+      geoSync,
+      syncedTimezone: null,
+      syncedLocale: null,
       title: 'Đang tải...',
       url,
       proxyId: options.proxyId ?? null,
@@ -163,9 +225,22 @@ export class DesktopTabManager {
       verifiedCountry: null,
     };
 
-    const entry: ManagedTab = { state, view, rotateTimer: null };
+    const entry: ManagedTab = {
+      state,
+      view,
+      rotateTimer: null,
+      acceptLanguageHeader: null,
+    };
     this.tabs.set(id, entry);
     this.tabOrder.push(id);
+
+    // Per-tab Accept-Language header sync matching proxy country
+    wc.session.webRequest.onBeforeSendHeaders((details, callback) => {
+      if (entry.acceptLanguageHeader) {
+        details.requestHeaders['Accept-Language'] = entry.acceptLanguageHeader;
+      }
+      callback({ requestHeaders: details.requestHeaders });
+    });
 
     // Handle HTTP/SOCKS proxy authentication automatically for private proxies
     wc.on('login', (event, _details, authInfo, callback) => {
@@ -254,12 +329,18 @@ export class DesktopTabManager {
       clearInterval(entry.rotateTimer);
     }
 
-    if (this.attachedView === entry.view) {
+    if (this.attachedViews.has(entry.view)) {
       try {
         this.window.contentView.removeChildView(entry.view);
       } catch {}
-      this.attachedView = null;
+      this.attachedViews.delete(entry.view);
     }
+
+    try {
+      if (entry.view.webContents.debugger.isAttached()) {
+        entry.view.webContents.debugger.detach();
+      }
+    } catch {}
 
     try {
       entry.view.webContents.close();
@@ -270,6 +351,15 @@ export class DesktopTabManager {
 
     if (this.activeTabId === tabId) {
       this.activeTabId = this.tabOrder[this.tabOrder.length - 1] ?? null;
+    }
+    if (this.splitBounds) {
+      if (this.splitBounds.primaryTabId === tabId) {
+        this.splitBounds.primaryTabId = this.activeTabId;
+      }
+      if (this.splitBounds.secondaryTabId === tabId) {
+        this.splitBounds.secondaryTabId =
+          this.tabOrder.find((id) => id !== this.splitBounds?.primaryTabId) ?? null;
+      }
     }
 
     this.syncVisibleView();
@@ -320,6 +410,7 @@ export class DesktopTabManager {
   async updateOptions(
     tabId: string,
     opts: {
+      geoSync?: boolean;
       webrtcBlock?: boolean;
       userAgent?: string;
       autoRotateMinutes?: number;
@@ -329,6 +420,11 @@ export class DesktopTabManager {
     const entry = this.tabs.get(tabId);
     if (!entry) return null;
 
+    if (opts.geoSync !== undefined) {
+      entry.state.geoSync = opts.geoSync;
+      const proxy = entry.state.proxyId ? this.engine.db.getProxyById(entry.state.proxyId) : null;
+      await this.applyGeoSync(entry, proxy);
+    }
     if (opts.webrtcBlock !== undefined) {
       entry.state.webrtcBlock = opts.webrtcBlock;
       entry.view.webContents.setWebRTCIPHandlingPolicy(
@@ -358,6 +454,83 @@ export class DesktopTabManager {
     await tabSession.clearStorageData();
     await tabSession.clearCache();
     entry.view.webContents.reload();
+  }
+
+  // ---- Pillar 3: Per-Tab Cookie Manager ----
+
+  async getCookies(tabId: string): Promise<BrowserCookieItem[]> {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return [];
+    const tabSession = session.fromPartition(entry.state.partition);
+    const list = await tabSession.cookies.get({});
+    return list.map((c) => ({
+      name: c.name,
+      value: c.value,
+      domain: c.domain ?? '',
+      path: c.path ?? '/',
+      secure: Boolean(c.secure),
+      httpOnly: Boolean(c.httpOnly),
+      sameSite: c.sameSite,
+      expirationDate: c.expirationDate,
+    }));
+  }
+
+  async setCookies(
+    tabId: string,
+    cookies: BrowserCookieItem[],
+  ): Promise<{ imported: number; failed: number }> {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return { imported: 0, failed: cookies.length };
+    const tabSession = session.fromPartition(entry.state.partition);
+
+    let imported = 0;
+    let failed = 0;
+    for (const c of cookies) {
+      if (!c?.name || !c?.domain) {
+        failed += 1;
+        continue;
+      }
+      const cleanDomain = c.domain.replace(/^\./, '');
+      const protocol = c.secure ? 'https' : 'http';
+      const cookiePath = c.path && c.path.startsWith('/') ? c.path : '/';
+      const details: CookiesSetDetails = {
+        url: `${protocol}://${cleanDomain}${cookiePath}`,
+        name: c.name,
+        value: c.value ?? '',
+        domain: c.domain,
+        path: cookiePath,
+        secure: Boolean(c.secure),
+        httpOnly: Boolean(c.httpOnly),
+        expirationDate: typeof c.expirationDate === 'number' ? c.expirationDate : undefined,
+      };
+      if (
+        c.sameSite === 'unspecified' ||
+        c.sameSite === 'no_restriction' ||
+        c.sameSite === 'lax' ||
+        c.sameSite === 'strict'
+      ) {
+        details.sameSite = c.sameSite;
+      }
+      try {
+        await tabSession.cookies.set(details);
+        imported += 1;
+      } catch {
+        failed += 1;
+      }
+    }
+    return { imported, failed };
+  }
+
+  async removeCookie(tabId: string, url: string, name: string): Promise<boolean> {
+    const entry = this.tabs.get(tabId);
+    if (!entry) return false;
+    const tabSession = session.fromPartition(entry.state.partition);
+    try {
+      await tabSession.cookies.remove(url, name);
+      return true;
+    } catch {
+      return false;
+    }
   }
 
   async checkIp(
@@ -425,6 +598,7 @@ export class DesktopTabManager {
         url: item.url,
         proxyId: item.proxyId,
         incognito: item.incognito,
+        geoSync: item.geoSync ?? true,
         webrtcBlock: item.webrtcBlock,
         userAgent: item.userAgent,
         autoRotateMinutes: item.autoRotateMinutes,
@@ -434,44 +608,87 @@ export class DesktopTabManager {
   }
 
   setViewportBounds(bounds: ViewportBounds): void {
+    this.splitBounds = null;
     this.bounds = bounds;
     this.syncVisibleView();
   }
 
+  setSplitViewportBounds(split: SplitViewportBounds): void {
+    this.splitBounds = split;
+    this.bounds = {
+      ...split.left,
+      visible: split.visible,
+    };
+    this.syncVisibleView();
+  }
+
   private syncVisibleView(): void {
-    const targetEntry = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
-    const shouldShow =
-      this.bounds.visible &&
-      this.bounds.width > 20 &&
-      this.bounds.height > 20 &&
-      Boolean(targetEntry);
+    const desired: Array<{ view: WebContentsView; rect: ViewportRect }> = [];
 
-    if (!shouldShow || !targetEntry) {
-      if (this.attachedView) {
-        try {
-          this.window.contentView.removeChildView(this.attachedView);
-        } catch {}
-        this.attachedView = null;
+    if (this.splitBounds) {
+      if (this.splitBounds.visible) {
+        const primaryId = this.splitBounds.primaryTabId ?? this.activeTabId;
+        const primaryEntry = primaryId ? this.tabs.get(primaryId) : null;
+        if (
+          primaryEntry &&
+          this.splitBounds.left.width > 20 &&
+          this.splitBounds.left.height > 20
+        ) {
+          desired.push({ view: primaryEntry.view, rect: this.splitBounds.left });
+        }
+
+        const secondaryId = this.splitBounds.secondaryTabId;
+        const secondaryEntry =
+          secondaryId && secondaryId !== primaryId ? this.tabs.get(secondaryId) : null;
+        if (
+          secondaryEntry &&
+          this.splitBounds.right &&
+          this.splitBounds.right.width > 20 &&
+          this.splitBounds.right.height > 20
+        ) {
+          desired.push({ view: secondaryEntry.view, rect: this.splitBounds.right });
+        }
       }
-      return;
+    } else if (this.bounds.visible && this.bounds.width > 20 && this.bounds.height > 20) {
+      const targetEntry = this.activeTabId ? this.tabs.get(this.activeTabId) : null;
+      if (targetEntry) {
+        desired.push({
+          view: targetEntry.view,
+          rect: {
+            x: this.bounds.x,
+            y: this.bounds.y,
+            width: this.bounds.width,
+            height: this.bounds.height,
+          },
+        });
+      }
     }
 
-    if (this.attachedView !== targetEntry.view) {
-      if (this.attachedView) {
+    const desiredSet = new Set(desired.map((d) => d.view));
+
+    // Detach any currently attached views no longer needed
+    for (const view of Array.from(this.attachedViews)) {
+      if (!desiredSet.has(view)) {
         try {
-          this.window.contentView.removeChildView(this.attachedView);
+          this.window.contentView.removeChildView(view);
         } catch {}
+        this.attachedViews.delete(view);
       }
-      this.window.contentView.addChildView(targetEntry.view);
-      this.attachedView = targetEntry.view;
     }
 
-    targetEntry.view.setBounds({
-      x: this.bounds.x,
-      y: this.bounds.y,
-      width: this.bounds.width,
-      height: this.bounds.height,
-    });
+    // Attach and position all desired views
+    for (const { view, rect } of desired) {
+      if (!this.attachedViews.has(view)) {
+        this.window.contentView.addChildView(view);
+        this.attachedViews.add(view);
+      }
+      view.setBounds({
+        x: Math.round(rect.x),
+        y: Math.round(rect.y),
+        width: Math.round(rect.width),
+        height: Math.round(rect.height),
+      });
+    }
   }
 
   destroyAll(): void {

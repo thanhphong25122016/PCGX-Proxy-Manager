@@ -1,10 +1,16 @@
 import {
   AppSettings,
+  BenchmarkProgress,
+  BrowserCookieItem,
   BrowserTabState,
   BrowserWorkspace,
   BrowserWorkspaceTab,
   CheckHistoryRecord,
+  DashboardAnalytics,
   DashboardStats,
+  FullBackupSnapshot,
+  GatewayConfig,
+  GatewayStatus,
   GeoRegionBucket,
   ProxyFilterQuery,
   ProxyProtocol,
@@ -20,6 +26,13 @@ import {
   ScanProgress,
 } from '../../shared/types';
 
+export interface DesktopViewportRect {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+
 export interface DesktopBridge {
   isDesktop: true;
   platform: string;
@@ -30,6 +43,7 @@ export interface DesktopBridge {
       url?: string;
       proxyId?: string | null;
       incognito?: boolean;
+      geoSync?: boolean;
       webrtcBlock?: boolean;
       userAgent?: string;
       autoRotateMinutes?: number;
@@ -45,6 +59,7 @@ export interface DesktopBridge {
     updateOptions: (
       tabId: string,
       opts: {
+        geoSync?: boolean;
         webrtcBlock?: boolean;
         userAgent?: string;
         autoRotateMinutes?: number;
@@ -52,14 +67,21 @@ export interface DesktopBridge {
       },
     ) => Promise<BrowserTabState | null>;
     clearStorage: (tabId: string) => Promise<void>;
+    getCookies: (tabId: string) => Promise<BrowserCookieItem[]>;
+    setCookies: (
+      tabId: string,
+      cookies: BrowserCookieItem[],
+    ) => Promise<{ imported: number; failed: number }>;
+    removeCookie: (tabId: string, url: string, name: string) => Promise<boolean>;
     checkIp: (tabId: string) => Promise<{ ip: string | null; country: string | null; error?: string }>;
     failover: (tabId: string) => Promise<BrowserTabState | null>;
-    setViewportBounds: (bounds: {
-      x: number;
-      y: number;
-      width: number;
-      height: number;
+    setViewportBounds: (bounds: DesktopViewportRect & { visible: boolean }) => Promise<void>;
+    setSplitViewportBounds: (split: {
       visible: boolean;
+      primaryTabId: string | null;
+      secondaryTabId: string | null;
+      left: DesktopViewportRect;
+      right: DesktopViewportRect | null;
     }) => Promise<void>;
     loadWorkspace: (tabs: BrowserWorkspaceTab[]) => Promise<void>;
     onStateChanged: (
@@ -133,8 +155,13 @@ export const api = {
       stats: DashboardStats;
       scan: ScanProgress;
       recheck: RecheckProgress;
+      benchmark: BenchmarkProgress;
+      gateway: GatewayStatus;
+      analytics: DashboardAnalytics;
       settings: AppSettings;
     }>('/api/stats'),
+
+  getAnalytics: () => apiFetch<DashboardAnalytics>('/api/analytics'),
 
   refreshRealIp: () =>
     apiFetch<{ realIp: string | null; stats: DashboardStats }>('/api/stats/refresh-ip', {
@@ -145,6 +172,20 @@ export const api = {
     apiFetch<AppSettings>('/api/settings', {
       method: 'PATCH',
       body: JSON.stringify(patch),
+    }),
+
+  exportFullBackupUrl: () => `${getApiBase()}/api/backup/export`,
+
+  importFullBackup: (snapshot: Partial<FullBackupSnapshot>) =>
+    apiFetch<{
+      ok: boolean;
+      proxiesRestored: number;
+      sourcesRestored: number;
+      workspacesRestored: number;
+      settings: AppSettings;
+    }>('/api/backup/import', {
+      method: 'POST',
+      body: JSON.stringify(snapshot),
     }),
 
   getGeoTree: () => apiFetch<{ regions: GeoRegionBucket[] }>('/api/geo/tree'),
@@ -175,16 +216,32 @@ export const api = {
       },
     ),
 
+  benchmarkSingleProxy: (id: string) =>
+    apiFetch<{ proxy: ProxyRecord }>(`/api/proxies/${encodeURIComponent(id)}/benchmark`, {
+      method: 'POST',
+    }),
+
+  startBenchmark: (payload?: { proxyIds?: string[]; limit?: number; concurrency?: number }) =>
+    apiFetch<BenchmarkProgress>('/api/proxies/benchmark', {
+      method: 'POST',
+      body: JSON.stringify(payload ?? {}),
+    }),
+
+  stopBenchmark: () =>
+    apiFetch<BenchmarkProgress>('/api/proxies/benchmark/stop', {
+      method: 'POST',
+    }),
+
   markProxyUsed: (id: string) =>
     apiFetch<{ ok: boolean }>(`/api/proxies/${encodeURIComponent(id)}/used`, { method: 'POST' }),
 
   deleteProxy: (id: string) =>
     apiFetch<{ deleted: boolean }>(`/api/proxies/${encodeURIComponent(id)}`, { method: 'DELETE' }),
 
-  cleanDeadProxies: (keepFavorites = true) =>
+  cleanDeadProxies: (keepFavorites = true, minConsecutiveFailures?: number) =>
     apiFetch<{ removed: number }>('/api/proxies/clean-dead', {
       method: 'POST',
-      body: JSON.stringify({ keepFavorites }),
+      body: JSON.stringify({ keepFavorites, minConsecutiveFailures }),
     }),
 
   importProxies: (payload: {
@@ -217,6 +274,43 @@ export const api = {
   },
 
   pacUrl: (proxyId: string) => `${getApiBase()}/api/proxies/${encodeURIComponent(proxyId)}/pac`,
+
+  // Gateway
+  gatewayStatus: () => apiFetch<GatewayStatus>('/api/gateway/status'),
+
+  gatewayStart: (override?: Partial<GatewayConfig>) =>
+    apiFetch<GatewayStatus>('/api/gateway/start', {
+      method: 'POST',
+      body: JSON.stringify(override ?? {}),
+    }),
+
+  gatewayStop: () => apiFetch<GatewayStatus>('/api/gateway/stop', { method: 'POST' }),
+
+  gatewayUpdateConfig: (patch: Partial<GatewayConfig>) =>
+    apiFetch<GatewayStatus>('/api/gateway/config', {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    }),
+
+  gatewayRotate: () =>
+    apiFetch<{ activeProxy: ProxyRecord | null; status: GatewayStatus }>('/api/gateway/rotate', {
+      method: 'POST',
+    }),
+
+  gatewayPin: (proxyId: string | null) =>
+    apiFetch<GatewayStatus>('/api/gateway/pin', {
+      method: 'POST',
+      body: JSON.stringify({ proxyId }),
+    }),
+
+  gatewayToggleSystemProxy: (enable: boolean) =>
+    apiFetch<{ supported: boolean; enabled: boolean; error?: string; status: GatewayStatus }>(
+      '/api/gateway/system-proxy',
+      {
+        method: 'POST',
+        body: JSON.stringify({ enable }),
+      },
+    ),
 
   // Sources
   listSources: () => apiFetch<{ sources: ProxySource[] }>('/api/sources'),

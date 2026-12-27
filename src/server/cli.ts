@@ -21,7 +21,7 @@ async function main() {
   const shutdown = async () => {
     console.log('\n[PCGX Proxy Manager] Đang lưu dữ liệu và tắt máy chủ...');
     await server.close();
-    engine.close();
+    await engine.shutdown();
     process.exit(0);
   };
 

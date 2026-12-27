@@ -8,10 +8,14 @@ import {
   AnonymityLevel,
   AppSettings,
   BrowserWorkspaceTab,
+  FullBackupSnapshot,
+  GatewayConfig,
+  IpType,
   ProxyFilterQuery,
   ProxyProtocol,
   ProxySourceType,
   ProxyStatus,
+  QualityGrade,
   RealtimeEvent,
   RecheckConfig,
   RegionCode,
@@ -43,7 +47,7 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
   const runtimeMode = options.runtimeMode ?? 'web';
 
   const app = express();
-  app.use(express.json({ limit: '5mb' }));
+  app.use(express.json({ limit: '15mb' }));
 
   // CORS headers for Vite dev mode / LAN access
   app.use((_req, res, next) => {
@@ -62,7 +66,7 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
     res.json({
       ok: true,
       app: 'PCGX Proxy Manager',
-      version: '1.0.0',
+      version: '2.0.0',
       runtimeMode,
       platform: process.platform,
     });
@@ -73,8 +77,15 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
       stats: engine.getStats(),
       scan: engine.getScanProgress(),
       recheck: engine.getRecheckProgress(),
+      benchmark: engine.getBenchmarkProgress(),
+      gateway: engine.gateway.getStatus(),
+      analytics: engine.db.getAnalytics(),
       settings: engine.db.getSettings(),
     });
+  });
+
+  app.get('/api/analytics', (_req, res) => {
+    res.json(engine.db.getAnalytics());
   });
 
   app.post('/api/stats/refresh-ip', async (_req, res) => {
@@ -91,6 +102,27 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
     const patch = (req.body ?? {}) as Partial<AppSettings>;
     const updated = engine.updateSettings(patch);
     res.json(updated);
+  });
+
+  // ---- Full Snapshot Backup & Restore ----
+  app.get('/api/backup/export', (_req, res) => {
+    const snapshot = engine.db.exportFullBackup();
+    const stamp = new Date().toISOString().slice(0, 10);
+    res.setHeader('Content-Type', 'application/json; charset=utf-8');
+    res.setHeader('Content-Disposition', `attachment; filename="pcgx-backup-${stamp}.json"`);
+    res.send(JSON.stringify(snapshot, null, 2));
+  });
+
+  app.post('/api/backup/import', (req, res) => {
+    const payload = (req.body ?? {}) as Partial<FullBackupSnapshot>;
+    if (!payload || typeof payload !== 'object') {
+      res.status(400).json({ error: 'Dữ liệu sao lưu không hợp lệ.' });
+      return;
+    }
+    const result = engine.db.importFullBackup(payload);
+    engine.emit('realtime', { type: 'proxies:changed', payload: { reason: 'backup-restore' } });
+    engine.emitStats();
+    res.json({ ok: true, ...result, settings: engine.db.getSettings() });
   });
 
   // ---- Geo Tree ----
@@ -147,9 +179,30 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
 
   app.post('/api/proxies/clean-dead', (req, res) => {
     const keepFavorites = req.body?.keepFavorites !== false;
-    const removed = engine.db.cleanDeadProxies(keepFavorites);
+    const minConsecutiveFailures =
+      typeof req.body?.minConsecutiveFailures === 'number' ? req.body.minConsecutiveFailures : undefined;
+    const removed = engine.db.cleanDeadProxies(keepFavorites, minConsecutiveFailures);
+    engine.emit('realtime', { type: 'proxies:changed', payload: { reason: 'clean-dead' } });
     engine.emitStats();
     res.json({ removed, keepFavorites });
+  });
+
+  app.post('/api/proxies/benchmark', async (req, res) => {
+    const { proxyIds, limit, concurrency } = (req.body ?? {}) as {
+      proxyIds?: string[];
+      limit?: number;
+      concurrency?: number;
+    };
+    const progress = await engine.startBenchmark({
+      proxyIds: Array.isArray(proxyIds) ? proxyIds : undefined,
+      limit: typeof limit === 'number' ? limit : undefined,
+      concurrency: typeof concurrency === 'number' ? concurrency : undefined,
+    });
+    res.json(progress);
+  });
+
+  app.post('/api/proxies/benchmark/stop', (_req, res) => {
+    res.json(engine.stopBenchmark());
   });
 
   app.post('/api/proxies/failover', (req, res) => {
@@ -215,6 +268,16 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
       return;
     }
     res.json({ result, proxy: engine.db.getProxyById(id) });
+  });
+
+  app.post('/api/proxies/:id/benchmark', async (req, res) => {
+    const id = decodeURIComponent(req.params.id);
+    const proxy = await engine.benchmarkSingleProxy(id);
+    if (!proxy) {
+      res.status(404).json({ error: 'Không tìm thấy proxy.' });
+      return;
+    }
+    res.json({ proxy });
   });
 
   app.get('/api/proxies/:id/pac', (req, res) => {
@@ -370,6 +433,66 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
     res.json({ deleted: true });
   });
 
+  // ---- Local Proxy Gateway ----
+  app.get('/api/gateway/status', (_req, res) => {
+    res.json(engine.gateway.getStatus());
+  });
+
+  app.post('/api/gateway/start', async (req, res) => {
+    try {
+      const override = (req.body ?? {}) as Partial<GatewayConfig>;
+      const status = await engine.gateway.start(Object.keys(override).length ? override : undefined);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Không thể khởi động Local Proxy Gateway.',
+        status: engine.gateway.getStatus(),
+      });
+    }
+  });
+
+  app.post('/api/gateway/stop', async (_req, res) => {
+    const status = await engine.gateway.stop();
+    res.json(status);
+  });
+
+  app.patch('/api/gateway/config', async (req, res) => {
+    try {
+      const patch = (req.body ?? {}) as Partial<GatewayConfig>;
+      const status = await engine.gateway.updateConfig(patch);
+      res.json(status);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Không thể cập nhật cấu hình Gateway.',
+        status: engine.gateway.getStatus(),
+      });
+    }
+  });
+
+  app.post('/api/gateway/rotate', (_req, res) => {
+    const activeProxy = engine.gateway.rotateNow('manual');
+    res.json({ activeProxy, status: engine.gateway.getStatus() });
+  });
+
+  app.post('/api/gateway/pin', (req, res) => {
+    const proxyId = typeof req.body?.proxyId === 'string' && req.body.proxyId.trim() ? req.body.proxyId.trim() : null;
+    const status = engine.gateway.pinProxy(proxyId);
+    res.json(status);
+  });
+
+  app.post('/api/gateway/system-proxy', async (req, res) => {
+    try {
+      const enable = Boolean(req.body?.enable);
+      const result = await engine.gateway.toggleSystemProxy(enable);
+      res.json(result);
+    } catch (err) {
+      res.status(400).json({
+        error: err instanceof Error ? err.message : 'Không thể thay đổi Windows System Proxy.',
+        status: engine.gateway.getStatus(),
+      });
+    }
+  });
+
   // ---- Web Mode Isolated Browser Launcher ----
   app.post('/api/web-browser/launch', (req, res) => {
     const { proxyId, url, profileKey, userAgent, incognito } = (req.body ?? {}) as {
@@ -433,6 +556,8 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
     socket.send(JSON.stringify({ type: 'stats:updated', payload: engine.getStats() }));
     socket.send(JSON.stringify({ type: 'scan:progress', payload: engine.getScanProgress() }));
     socket.send(JSON.stringify({ type: 'recheck:progress', payload: engine.getRecheckProgress() }));
+    socket.send(JSON.stringify({ type: 'benchmark:progress', payload: engine.getBenchmarkProgress() }));
+    socket.send(JSON.stringify({ type: 'gateway:status', payload: engine.gateway.getStatus() }));
   });
 
   await new Promise<void>((resolve, reject) => {
@@ -483,13 +608,17 @@ function parseFilterQuery(req: Request): ProxyFilterQuery {
     protocol: q.protocol ? (String(q.protocol) as ProxyProtocol | 'ALL') : undefined,
     anonymity: q.anonymity ? (String(q.anonymity) as AnonymityLevel | 'ALL') : undefined,
     status: q.status ? (String(q.status) as ProxyStatus | 'ALL') : undefined,
+    grade: q.grade ? (String(q.grade) as 'ALL' | 'SA' | QualityGrade) : undefined,
+    ipType: q.ipType ? (String(q.ipType) as IpType | 'ALL') : undefined,
+    siteKey: q.siteKey ? String(q.siteKey) : undefined,
     maxLatencyMs: parseNum(q.maxLatencyMs),
+    minSpeedKbps: parseNum(q.minSpeedKbps),
     httpsOnly: parseBool(q.httpsOnly),
     favoritesOnly: parseBool(q.favoritesOnly),
     staleMinMinutes: parseNum(q.staleMinMinutes),
     search: q.search ? String(q.search) : undefined,
     sortBy: q.sortBy as ProxyFilterQuery['sortBy'],
-    sortDir: q.sortDir === 'desc' ? 'desc' : 'asc',
+    sortDir: q.sortDir === 'desc' ? 'desc' : q.sortDir === 'asc' ? 'asc' : undefined,
     limit: parseNum(q.limit),
     offset: parseNum(q.offset),
   };

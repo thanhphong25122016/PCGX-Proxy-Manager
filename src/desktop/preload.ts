@@ -1,5 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
-import { BrowserTabState, BrowserWorkspaceTab } from '../shared/types';
+import { BrowserCookieItem, BrowserTabState, BrowserWorkspaceTab } from '../shared/types';
+import { SplitViewportBounds, ViewportBounds } from './tabManager';
 
 const desktopBridge = {
   isDesktop: true as const,
@@ -12,6 +13,7 @@ const desktopBridge = {
       url?: string;
       proxyId?: string | null;
       incognito?: boolean;
+      geoSync?: boolean;
       webrtcBlock?: boolean;
       userAgent?: string;
       autoRotateMinutes?: number;
@@ -29,6 +31,7 @@ const desktopBridge = {
     updateOptions: (
       tabId: string,
       opts: {
+        geoSync?: boolean;
         webrtcBlock?: boolean;
         userAgent?: string;
         autoRotateMinutes?: number;
@@ -38,19 +41,25 @@ const desktopBridge = {
       ipcRenderer.invoke('pcgx:tabs:updateOptions', tabId, opts),
     clearStorage: (tabId: string): Promise<void> =>
       ipcRenderer.invoke('pcgx:tabs:clearStorage', tabId),
+    getCookies: (tabId: string): Promise<BrowserCookieItem[]> =>
+      ipcRenderer.invoke('pcgx:tabs:getCookies', tabId),
+    setCookies: (
+      tabId: string,
+      cookies: BrowserCookieItem[],
+    ): Promise<{ imported: number; failed: number }> =>
+      ipcRenderer.invoke('pcgx:tabs:setCookies', tabId, cookies),
+    removeCookie: (tabId: string, url: string, name: string): Promise<boolean> =>
+      ipcRenderer.invoke('pcgx:tabs:removeCookie', tabId, url, name),
     checkIp: (
       tabId: string,
     ): Promise<{ ip: string | null; country: string | null; error?: string }> =>
       ipcRenderer.invoke('pcgx:tabs:checkIp', tabId),
     failover: (tabId: string): Promise<BrowserTabState | null> =>
       ipcRenderer.invoke('pcgx:tabs:failover', tabId),
-    setViewportBounds: (bounds: {
-      x: number;
-      y: number;
-      width: number;
-      height: number;
-      visible: boolean;
-    }): Promise<void> => ipcRenderer.invoke('pcgx:tabs:setViewportBounds', bounds),
+    setViewportBounds: (bounds: ViewportBounds): Promise<void> =>
+      ipcRenderer.invoke('pcgx:tabs:setViewportBounds', bounds),
+    setSplitViewportBounds: (split: SplitViewportBounds): Promise<void> =>
+      ipcRenderer.invoke('pcgx:tabs:setSplitViewportBounds', split),
     loadWorkspace: (tabs: BrowserWorkspaceTab[]): Promise<void> =>
       ipcRenderer.invoke('pcgx:tabs:loadWorkspace', tabs),
     onStateChanged: (

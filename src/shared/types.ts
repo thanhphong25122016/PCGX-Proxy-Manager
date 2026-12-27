@@ -2,6 +2,8 @@ export type ProxyProtocol = 'http' | 'https' | 'socks4' | 'socks5';
 export type AnonymityLevel = 'elite' | 'anonymous' | 'transparent' | 'unknown';
 export type ProxyStatus = 'alive' | 'dead' | 'unchecked';
 export type RegionCode = 'SEA' | 'APAC' | 'EU' | 'NA' | 'SA' | 'MEA' | 'OTHER';
+export type QualityGrade = 'S' | 'A' | 'B' | 'C';
+export type IpType = 'isp' | 'datacenter' | 'unknown';
 
 export interface ProxyCandidate {
   protocol: ProxyProtocol;
@@ -28,11 +30,16 @@ export interface ProxyRecord {
   region: RegionCode;
   city: string;
   isp: string;
+  ipType: IpType;
   anonymity: AnonymityLevel;
   supportsHttps: boolean;
   status: ProxyStatus;
   latencyMs: number | null;
   prevLatencyMs: number | null;
+  speedKbps: number | null;
+  qualityScore: number;
+  qualityGrade: QualityGrade;
+  siteMatrix: Record<string, boolean>;
   checkCount: number;
   successCount: number;
   consecutiveFailures: number;
@@ -120,6 +127,7 @@ export interface RecheckConfig {
   concurrency: number;
   timeoutMs: number;
   checkHttps: boolean;
+  deepBenchmark?: boolean;
 }
 
 export interface RecheckItemResult {
@@ -135,6 +143,9 @@ export interface RecheckItemResult {
   prevLatencyMs: number | null;
   newLatencyMs: number | null;
   latencyDeltaMs: number | null;
+  speedKbps?: number | null;
+  qualityGrade?: QualityGrade;
+  siteMatrix?: Record<string, boolean>;
   error?: string;
   checkedAt: string;
 }
@@ -153,18 +164,32 @@ export interface RecheckProgress {
   results: RecheckItemResult[];
 }
 
+export interface BenchmarkProgress {
+  running: boolean;
+  total: number;
+  completed: number;
+  succeeded: number;
+  failed: number;
+  startedAt: string | null;
+  finishedAt: string | null;
+}
+
 export interface ProxyFilterQuery {
   region?: RegionCode | 'ALL';
   countryCode?: string | 'ALL';
   protocol?: ProxyProtocol | 'ALL';
   anonymity?: AnonymityLevel | 'ALL';
   status?: ProxyStatus | 'ALL';
+  grade?: 'ALL' | 'SA' | QualityGrade;
+  ipType?: IpType | 'ALL';
+  siteKey?: string;
   maxLatencyMs?: number;
+  minSpeedKbps?: number;
   httpsOnly?: boolean;
   favoritesOnly?: boolean;
   staleMinMinutes?: number;
   search?: string;
-  sortBy?: 'latency' | 'lastChecked' | 'uptime' | 'country' | 'firstSeen';
+  sortBy?: 'latency' | 'quality' | 'speed' | 'lastChecked' | 'uptime' | 'country' | 'firstSeen';
   sortDir?: 'asc' | 'desc';
   limit?: number;
   offset?: number;
@@ -192,6 +217,11 @@ export interface DashboardStats {
   aliveProxies: number;
   deadProxies: number;
   favoriteProxies: number;
+  gradeSCount: number;
+  gradeACount: number;
+  ispCount: number;
+  avgLatencyMs: number | null;
+  avgSpeedKbps: number | null;
   staleCount30m: number;
   staleCount2h: number;
   staleCount6h: number;
@@ -199,12 +229,117 @@ export interface DashboardStats {
   realIp: string | null;
   lastScanAt: string | null;
   autoRecheckFavoritesMinutes: number;
+  autoHarvestIntervalMinutes: number;
+}
+
+export interface DashboardAnalytics {
+  latencyBuckets: {
+    under100: number;
+    from100To300: number;
+    from300To600: number;
+    over600: number;
+  };
+  gradeDistribution: {
+    S: number;
+    A: number;
+    B: number;
+    C: number;
+  };
+  topSources: Array<{
+    id: string;
+    name: string;
+    totalFetched: number;
+    totalAlive: number;
+    yieldPct: number;
+    enabled: boolean;
+  }>;
+  regions: GeoRegionBucket[];
+}
+
+// ---- Pillar 2: Local Proxy Gateway ----
+
+export type GatewayRoutingMode = 'sticky' | 'rotate-interval' | 'rotate-request';
+export type GatewayPoolFilter =
+  | 'all-alive'
+  | 'grade-sa'
+  | 'favorites'
+  | `region:${RegionCode}`
+  | `country:${string}`;
+
+export interface GatewayConfig {
+  enabled: boolean;
+  httpPort: number;
+  socksPort: number;
+  routingMode: GatewayRoutingMode;
+  poolFilter: GatewayPoolFilter;
+  rotateIntervalMinutes: number;
+  rotateEveryRequests: number;
+  autoFailover: boolean;
+  pinnedProxyId: string | null;
+}
+
+export interface GatewayTrafficEntry {
+  ts: string;
+  kind: 'http' | 'connect' | 'socks5' | 'failover' | 'rotate' | 'error';
+  target: string;
+  upstream: string;
+  status: string;
+  latencyMs?: number;
+}
+
+export interface GatewayStatus {
+  running: boolean;
+  httpPort: number;
+  socksPort: number;
+  httpListening: boolean;
+  socksListening: boolean;
+  systemProxyEnabled: boolean;
+  systemProxySupported: boolean;
+  config: GatewayConfig;
+  activeProxy: ProxyRecord | null;
+  poolSize: number;
+  totalRequests: number;
+  requestsPerMin: number;
+  bytesIn: number;
+  bytesOut: number;
+  failoverCount: number;
+  recentLogs: GatewayTrafficEntry[];
+  lastError: string | null;
+}
+
+// ---- Pillar 3: Multi-Tab Browser Pro ----
+
+export interface GeoFingerprintProfile {
+  countryCode: string;
+  timezone: string;
+  locale: string;
+  acceptLanguage: string;
+}
+
+export interface BrowserCookieItem {
+  name: string;
+  value: string;
+  domain: string;
+  path: string;
+  secure: boolean;
+  httpOnly: boolean;
+  sameSite?: string;
+  expirationDate?: number;
+}
+
+export interface BookmarkItem {
+  id: string;
+  label: string;
+  url: string;
 }
 
 export interface BrowserTabState {
   id: string;
   partition: string;
   incognito?: boolean;
+  geoSync?: boolean;
+  syncedTimezone?: string | null;
+  syncedLocale?: string | null;
   title: string;
   url: string;
   proxyId: string | null;
@@ -224,6 +359,7 @@ export interface BrowserWorkspaceTab {
   url: string;
   proxyId: string | null;
   incognito?: boolean;
+  geoSync?: boolean;
   webrtcBlock: boolean;
   userAgent: string;
   autoRotateMinutes: number;
@@ -237,12 +373,36 @@ export interface BrowserWorkspace {
   updatedAt: string;
 }
 
+export interface MatrixTargetConfig {
+  key: string;
+  label: string;
+  url: string;
+}
+
 export interface AppSettings {
   autoRecheckFavoritesMinutes: number;
+  autoHarvestIntervalMinutes: number;
+  autoCleanDeadAfterFailures: number;
   defaultStaleThresholdMinutes: number;
   defaultConcurrency: number;
   defaultTcpTimeoutMs: number;
   defaultRequestTimeoutMs: number;
+  minimizeToTray: boolean;
+  autoDisableSystemProxyOnExit: boolean;
+  homeUrl: string;
+  customJudges: string[];
+  matrixTargets: MatrixTargetConfig[];
+  bookmarks: BookmarkItem[];
+  gateway: GatewayConfig;
+}
+
+export interface FullBackupSnapshot {
+  version: string;
+  exportedAt: string;
+  proxies: ProxyRecord[];
+  sources: ProxySource[];
+  workspaces: BrowserWorkspace[];
+  settings: AppSettings;
 }
 
 export interface UserAgentPreset {
@@ -288,5 +448,7 @@ export type RealtimeEvent =
   | { type: 'scan:progress'; payload: ScanProgress }
   | { type: 'scan:alive'; payload: ProxyRecord }
   | { type: 'recheck:progress'; payload: RecheckProgress }
+  | { type: 'benchmark:progress'; payload: BenchmarkProgress }
+  | { type: 'gateway:status'; payload: GatewayStatus }
   | { type: 'proxies:changed'; payload: { reason: string } }
   | { type: 'stats:updated'; payload: DashboardStats };

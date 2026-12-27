@@ -7,15 +7,19 @@ import {
   BrowserWorkspace,
   BrowserWorkspaceTab,
   CheckHistoryRecord,
+  DashboardAnalytics,
   DashboardStats,
+  FullBackupSnapshot,
   GeoCountryBucket,
   GeoRegionBucket,
+  IpType,
   ProxyFilterQuery,
   ProxyProtocol,
   ProxyRecord,
   ProxySource,
   ProxySourceType,
   ProxyStatus,
+  QualityGrade,
   RegionCode,
 } from '../../shared/types';
 import {
@@ -28,13 +32,42 @@ import {
 } from '../../shared/regions';
 import { makeProxyId } from '../../shared/parser';
 import { DEFAULT_PROXY_SOURCES } from '../harvester/sources';
+import { classifyIpType, computeQualityScore } from '../tester/quality';
 
-const DEFAULT_SETTINGS: AppSettings = {
+export const DEFAULT_SETTINGS: AppSettings = {
   autoRecheckFavoritesMinutes: 0,
+  autoHarvestIntervalMinutes: 0,
+  autoCleanDeadAfterFailures: 3,
   defaultStaleThresholdMinutes: 120,
   defaultConcurrency: 60,
   defaultTcpTimeoutMs: 2500,
   defaultRequestTimeoutMs: 6000,
+  minimizeToTray: true,
+  autoDisableSystemProxyOnExit: true,
+  homeUrl: 'https://whoer.net',
+  customJudges: [],
+  matrixTargets: [
+    { key: 'google', label: 'Google', url: 'https://www.google.com/generate_204' },
+    { key: 'cloudflare', label: 'Cloudflare', url: 'https://1.1.1.1/cdn-cgi/trace' },
+    { key: 'youtube', label: 'YouTube', url: 'https://www.youtube.com/generate_204' },
+  ],
+  bookmarks: [
+    { id: 'bm-whoer', label: 'whoer.net', url: 'https://whoer.net' },
+    { id: 'bm-bleaks', label: 'browserleaks.com', url: 'https://browserleaks.com/webrtc' },
+    { id: 'bm-ipleak', label: 'ipleak.net', url: 'https://ipleak.net' },
+    { id: 'bm-google', label: 'google.com', url: 'https://www.google.com' },
+  ],
+  gateway: {
+    enabled: false,
+    httpPort: 10808,
+    socksPort: 10809,
+    routingMode: 'sticky',
+    poolFilter: 'grade-sa',
+    rotateIntervalMinutes: 5,
+    rotateEveryRequests: 20,
+    autoFailover: true,
+    pinnedProxyId: null,
+  },
 };
 
 let sqlJsPromise: Promise<SqlJsStatic> | null = null;
@@ -44,7 +77,6 @@ function resolveSqlWasmPath(): string {
     path.join(__dirname, '../../../node_modules/sql.js/dist/sql-wasm.wasm'),
     path.join(process.cwd(), 'node_modules/sql.js/dist/sql-wasm.wasm'),
   ];
-  // Support Electron ASAR unpacked path when packaged
   if (typeof process.resourcesPath === 'string') {
     candidates.unshift(
       path.join(
@@ -80,10 +112,13 @@ export interface UpsertProxyInput {
   region?: RegionCode;
   city?: string;
   isp?: string;
+  ipType?: IpType;
   anonymity?: AnonymityLevel;
   supportsHttps?: boolean;
   status: ProxyStatus;
   latencyMs?: number | null;
+  speedKbps?: number | null;
+  siteMatrix?: Record<string, boolean>;
   sources?: string[];
   isFavorite?: boolean;
   alias?: string;
@@ -115,6 +150,7 @@ export class ProxyDatabase {
     }
 
     instance.initSchema();
+    instance.migrateSchemaV2();
     instance.seedDefaultSources();
     instance.saveNow();
     return instance;
@@ -134,11 +170,16 @@ export class ProxyDatabase {
         region TEXT NOT NULL DEFAULT 'OTHER',
         city TEXT NOT NULL DEFAULT '',
         isp TEXT NOT NULL DEFAULT '',
+        ip_type TEXT NOT NULL DEFAULT 'unknown',
         anonymity TEXT NOT NULL DEFAULT 'unknown',
         supports_https INTEGER NOT NULL DEFAULT 0,
         status TEXT NOT NULL DEFAULT 'unchecked',
         latency_ms INTEGER,
         prev_latency_ms INTEGER,
+        speed_kbps INTEGER,
+        quality_score INTEGER NOT NULL DEFAULT 0,
+        quality_grade TEXT NOT NULL DEFAULT 'C',
+        site_matrix_json TEXT NOT NULL DEFAULT '{}',
         check_count INTEGER NOT NULL DEFAULT 0,
         success_count INTEGER NOT NULL DEFAULT 0,
         consecutive_failures INTEGER NOT NULL DEFAULT 0,
@@ -194,6 +235,35 @@ export class ProxyDatabase {
         value_json TEXT NOT NULL
       );
     `);
+  }
+
+  /**
+   * Additive V2 schema migration for upgrading existing v1.0 SQLite databases seamlessly.
+   */
+  private migrateSchemaV2(): void {
+    const cols = this.queryAll<{ name: string }>(`PRAGMA table_info(proxies)`).map((c) =>
+      String(c.name),
+    );
+    const colSet = new Set(cols);
+
+    if (!colSet.has('ip_type')) {
+      this.db.run(`ALTER TABLE proxies ADD COLUMN ip_type TEXT NOT NULL DEFAULT 'unknown'`);
+    }
+    if (!colSet.has('speed_kbps')) {
+      this.db.run(`ALTER TABLE proxies ADD COLUMN speed_kbps INTEGER`);
+    }
+    if (!colSet.has('quality_score')) {
+      this.db.run(`ALTER TABLE proxies ADD COLUMN quality_score INTEGER NOT NULL DEFAULT 0`);
+    }
+    if (!colSet.has('quality_grade')) {
+      this.db.run(`ALTER TABLE proxies ADD COLUMN quality_grade TEXT NOT NULL DEFAULT 'C'`);
+    }
+    if (!colSet.has('site_matrix_json')) {
+      this.db.run(`ALTER TABLE proxies ADD COLUMN site_matrix_json TEXT NOT NULL DEFAULT '{}'`);
+    }
+
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_proxies_quality ON proxies(quality_score DESC)`);
+    this.db.run(`CREATE INDEX IF NOT EXISTS idx_proxies_grade ON proxies(quality_grade)`);
   }
 
   private seedDefaultSources(): void {
@@ -286,11 +356,16 @@ export class ProxyDatabase {
       region: String(row.region) as RegionCode,
       city: String(row.city ?? ''),
       isp: String(row.isp ?? ''),
+      ipType: (String(row.ip_type ?? 'unknown') as IpType) || 'unknown',
       anonymity: String(row.anonymity ?? 'unknown') as AnonymityLevel,
       supportsHttps: Number(row.supports_https) === 1,
       status: String(row.status) as ProxyStatus,
       latencyMs: row.latency_ms != null ? Number(row.latency_ms) : null,
       prevLatencyMs: row.prev_latency_ms != null ? Number(row.prev_latency_ms) : null,
+      speedKbps: row.speed_kbps != null ? Number(row.speed_kbps) : null,
+      qualityScore: Number(row.quality_score ?? 0),
+      qualityGrade: (String(row.quality_grade ?? 'C') as QualityGrade) || 'C',
+      siteMatrix: safeParseJsonRecord(row.site_matrix_json),
       checkCount: Number(row.check_count ?? 0),
       successCount: Number(row.success_count ?? 0),
       consecutiveFailures: Number(row.consecutive_failures ?? 0),
@@ -320,6 +395,13 @@ export class ProxyDatabase {
     const region = input.region ?? getRegionForCountry(countryCode);
     const city = input.city ?? existing?.city ?? '';
     const isp = input.isp ?? existing?.isp ?? '';
+    const ipType: IpType =
+      input.ipType && input.ipType !== 'unknown'
+        ? input.ipType
+        : existing?.ipType && existing.ipType !== 'unknown'
+          ? existing.ipType
+          : classifyIpType(isp);
+
     const anonymity = input.anonymity ?? existing?.anonymity ?? 'unknown';
     const supportsHttps =
       input.supportsHttps !== undefined
@@ -349,6 +431,26 @@ export class ProxyDatabase {
         ? (input.latencyMs ?? existing?.latencyMs ?? null)
         : (existing?.latencyMs ?? null);
 
+    const speedKbps =
+      input.speedKbps !== undefined ? input.speedKbps : (existing?.speedKbps ?? null);
+
+    const siteMatrix: Record<string, boolean> =
+      input.siteMatrix !== undefined
+        ? { ...(existing?.siteMatrix ?? {}), ...input.siteMatrix }
+        : (existing?.siteMatrix ?? {});
+
+    const { score: qualityScore, grade: qualityGrade } = computeQualityScore({
+      status: input.status,
+      latencyMs,
+      checkCount,
+      successCount,
+      anonymity,
+      supportsHttps,
+      speedKbps,
+      siteMatrix,
+      ipType,
+    });
+
     const checkedAt =
       input.checkedAt !== undefined
         ? input.checkedAt
@@ -368,12 +470,13 @@ export class ProxyDatabase {
     this.db.run(
       `INSERT INTO proxies (
         id, protocol, host, port, username, password,
-        country_code, country_name, region, city, isp,
+        country_code, country_name, region, city, isp, ip_type,
         anonymity, supports_https, status, latency_ms, prev_latency_ms,
+        speed_kbps, quality_score, quality_grade, site_matrix_json,
         check_count, success_count, consecutive_failures,
         is_favorite, alias, tags_json, notes, sources_json,
         first_seen_at, last_checked_at, last_used_at
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       ON CONFLICT(id) DO UPDATE SET
         username = excluded.username,
         password = excluded.password,
@@ -382,11 +485,16 @@ export class ProxyDatabase {
         region = excluded.region,
         city = excluded.city,
         isp = excluded.isp,
+        ip_type = excluded.ip_type,
         anonymity = excluded.anonymity,
         supports_https = excluded.supports_https,
         status = excluded.status,
         latency_ms = excluded.latency_ms,
         prev_latency_ms = excluded.prev_latency_ms,
+        speed_kbps = excluded.speed_kbps,
+        quality_score = excluded.quality_score,
+        quality_grade = excluded.quality_grade,
+        site_matrix_json = excluded.site_matrix_json,
         check_count = excluded.check_count,
         success_count = excluded.success_count,
         consecutive_failures = excluded.consecutive_failures,
@@ -408,11 +516,16 @@ export class ProxyDatabase {
         region,
         city,
         isp,
+        ipType,
         anonymity,
         supportsHttps ? 1 : 0,
         input.status,
         latencyMs,
         prevLatencyMs,
+        speedKbps,
+        qualityScore,
+        qualityGrade,
+        JSON.stringify(siteMatrix),
         checkCount,
         successCount,
         consecutiveFailures,
@@ -469,19 +582,22 @@ export class ProxyDatabase {
     return true;
   }
 
-  cleanDeadProxies(keepFavorites = true): number {
+  cleanDeadProxies(keepFavorites = true, minConsecutiveFailures = 0): number {
+    const conds = [`status = 'dead'`];
+    const params: unknown[] = [];
+    if (keepFavorites) conds.push(`is_favorite = 0`);
+    if (minConsecutiveFailures > 0) {
+      conds.push(`consecutive_failures >= ?`);
+      params.push(minConsecutiveFailures);
+    }
+    const where = conds.join(' AND ');
     const countRow = this.queryOne<{ cnt: number }>(
-      keepFavorites
-        ? `SELECT COUNT(*) AS cnt FROM proxies WHERE status = 'dead' AND is_favorite = 0`
-        : `SELECT COUNT(*) AS cnt FROM proxies WHERE status = 'dead'`,
+      `SELECT COUNT(*) AS cnt FROM proxies WHERE ${where}`,
+      params,
     );
     const removed = Number(countRow?.cnt ?? 0);
     if (removed > 0) {
-      if (keepFavorites) {
-        this.db.run(`DELETE FROM proxies WHERE status = 'dead' AND is_favorite = 0`);
-      } else {
-        this.db.run(`DELETE FROM proxies WHERE status = 'dead'`);
-      }
+      this.db.run(`DELETE FROM proxies WHERE ${where}`, params as (string | number)[]);
       this.scheduleSave();
     }
     return removed;
@@ -511,9 +627,29 @@ export class ProxyDatabase {
       conditions.push(`status = ?`);
       params.push(filter.status);
     }
+    if (filter.grade && filter.grade !== 'ALL') {
+      if (filter.grade === 'SA') {
+        conditions.push(`quality_grade IN ('S', 'A')`);
+      } else {
+        conditions.push(`quality_grade = ?`);
+        params.push(filter.grade);
+      }
+    }
+    if (filter.ipType && filter.ipType !== 'ALL') {
+      conditions.push(`ip_type = ?`);
+      params.push(filter.ipType);
+    }
+    if (filter.siteKey && filter.siteKey.trim()) {
+      conditions.push(`site_matrix_json LIKE ?`);
+      params.push(`%"${filter.siteKey.trim()}":true%`);
+    }
     if (filter.maxLatencyMs && filter.maxLatencyMs > 0) {
       conditions.push(`latency_ms IS NOT NULL AND latency_ms <= ?`);
       params.push(filter.maxLatencyMs);
+    }
+    if (filter.minSpeedKbps && filter.minSpeedKbps > 0) {
+      conditions.push(`speed_kbps IS NOT NULL AND speed_kbps >= ?`);
+      params.push(filter.minSpeedKbps);
     }
     if (filter.httpsOnly) {
       conditions.push(`supports_https = 1`);
@@ -547,8 +683,14 @@ export class ProxyDatabase {
     const total = Number(totalRow?.cnt ?? 0);
 
     const dir = filter.sortDir === 'desc' ? 'DESC' : 'ASC';
-    let orderClause = `ORDER BY CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ${dir}, last_checked_at DESC`;
-    if (filter.sortBy === 'lastChecked') {
+    let orderClause = `ORDER BY quality_score DESC, CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ASC`;
+    if (filter.sortBy === 'latency') {
+      orderClause = `ORDER BY CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ${dir}, quality_score DESC`;
+    } else if (filter.sortBy === 'quality') {
+      orderClause = `ORDER BY quality_score ${dir}, CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ASC`;
+    } else if (filter.sortBy === 'speed') {
+      orderClause = `ORDER BY COALESCE(speed_kbps, -1) ${dir}, quality_score DESC`;
+    } else if (filter.sortBy === 'lastChecked') {
       orderClause = `ORDER BY COALESCE(last_checked_at, '') ${dir}`;
     } else if (filter.sortBy === 'uptime') {
       orderClause = `ORDER BY CASE WHEN check_count = 0 THEN 0 ELSE (CAST(success_count AS REAL) / check_count) END ${dir}`;
@@ -654,12 +796,22 @@ export class ProxyDatabase {
       alive: number;
       dead: number;
       fav: number;
+      grade_s: number;
+      grade_a: number;
+      isp_cnt: number;
+      avg_lat: number | null;
+      avg_spd: number | null;
     }>(
       `SELECT
         COUNT(*) AS total,
         SUM(CASE WHEN status = 'alive' THEN 1 ELSE 0 END) AS alive,
         SUM(CASE WHEN status = 'dead' THEN 1 ELSE 0 END) AS dead,
-        SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END) AS fav
+        SUM(CASE WHEN is_favorite = 1 THEN 1 ELSE 0 END) AS fav,
+        SUM(CASE WHEN status = 'alive' AND quality_grade = 'S' THEN 1 ELSE 0 END) AS grade_s,
+        SUM(CASE WHEN status = 'alive' AND quality_grade = 'A' THEN 1 ELSE 0 END) AS grade_a,
+        SUM(CASE WHEN status = 'alive' AND ip_type = 'isp' THEN 1 ELSE 0 END) AS isp_cnt,
+        AVG(CASE WHEN status = 'alive' AND latency_ms IS NOT NULL THEN latency_ms END) AS avg_lat,
+        AVG(CASE WHEN status = 'alive' AND speed_kbps IS NOT NULL THEN speed_kbps END) AS avg_spd
        FROM proxies`,
     );
 
@@ -684,6 +836,11 @@ export class ProxyDatabase {
       aliveProxies: Number(counts?.alive ?? 0),
       deadProxies: Number(counts?.dead ?? 0),
       favoriteProxies: Number(counts?.fav ?? 0),
+      gradeSCount: Number(counts?.grade_s ?? 0),
+      gradeACount: Number(counts?.grade_a ?? 0),
+      ispCount: Number(counts?.isp_cnt ?? 0),
+      avgLatencyMs: counts?.avg_lat != null ? Math.round(Number(counts.avg_lat)) : null,
+      avgSpeedKbps: counts?.avg_spd != null ? Math.round(Number(counts.avg_spd)) : null,
       staleCount30m: countStale(30),
       staleCount2h: countStale(120),
       staleCount6h: countStale(360),
@@ -691,6 +848,61 @@ export class ProxyDatabase {
       realIp,
       lastScanAt,
       autoRecheckFavoritesMinutes: settings.autoRecheckFavoritesMinutes,
+      autoHarvestIntervalMinutes: settings.autoHarvestIntervalMinutes,
+    };
+  }
+
+  getAnalytics(): DashboardAnalytics {
+    const lat = this.queryOne<{
+      u100: number;
+      b100_300: number;
+      b300_600: number;
+      o600: number;
+      gs: number;
+      ga: number;
+      gb: number;
+      gc: number;
+    }>(
+      `SELECT
+        SUM(CASE WHEN status = 'alive' AND latency_ms IS NOT NULL AND latency_ms < 100 THEN 1 ELSE 0 END) AS u100,
+        SUM(CASE WHEN status = 'alive' AND latency_ms >= 100 AND latency_ms < 300 THEN 1 ELSE 0 END) AS b100_300,
+        SUM(CASE WHEN status = 'alive' AND latency_ms >= 300 AND latency_ms < 600 THEN 1 ELSE 0 END) AS b300_600,
+        SUM(CASE WHEN status = 'alive' AND latency_ms >= 600 THEN 1 ELSE 0 END) AS o600,
+        SUM(CASE WHEN status = 'alive' AND quality_grade = 'S' THEN 1 ELSE 0 END) AS gs,
+        SUM(CASE WHEN status = 'alive' AND quality_grade = 'A' THEN 1 ELSE 0 END) AS ga,
+        SUM(CASE WHEN status = 'alive' AND quality_grade = 'B' THEN 1 ELSE 0 END) AS gb,
+        SUM(CASE WHEN status = 'alive' AND quality_grade = 'C' THEN 1 ELSE 0 END) AS gc
+       FROM proxies`,
+    );
+
+    const sources = this.listSources()
+      .map((s) => ({
+        id: s.id,
+        name: s.name,
+        totalFetched: s.totalFetched,
+        totalAlive: s.totalAlive,
+        yieldPct:
+          s.totalFetched > 0 ? Math.round((s.totalAlive / s.totalFetched) * 1000) / 10 : 0,
+        enabled: s.enabled,
+      }))
+      .sort((a, b) => b.yieldPct - a.yieldPct || b.totalAlive - a.totalAlive)
+      .slice(0, 8);
+
+    return {
+      latencyBuckets: {
+        under100: Number(lat?.u100 ?? 0),
+        from100To300: Number(lat?.b100_300 ?? 0),
+        from300To600: Number(lat?.b300_600 ?? 0),
+        over600: Number(lat?.o600 ?? 0),
+      },
+      gradeDistribution: {
+        S: Number(lat?.gs ?? 0),
+        A: Number(lat?.ga ?? 0),
+        B: Number(lat?.gb ?? 0),
+        C: Number(lat?.gc ?? 0),
+      },
+      topSources: sources,
+      regions: this.getGeoTree(),
     };
   }
 
@@ -712,16 +924,25 @@ export class ProxyDatabase {
   }
 
   addSource(input: {
+    id?: string;
     name: string;
     url: string;
     sourceType: ProxySourceType;
     defaultProtocol: ProxyProtocol | 'mixed';
+    enabled?: boolean;
   }): ProxySource {
-    const id = `custom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
+    const id = input.id || `custom-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`;
     this.db.run(
-      `INSERT INTO proxy_sources (id, name, url, source_type, default_protocol, enabled)
-       VALUES (?, ?, ?, ?, ?, 1)`,
-      [id, input.name.trim(), input.url.trim(), input.sourceType, input.defaultProtocol],
+      `INSERT OR REPLACE INTO proxy_sources (id, name, url, source_type, default_protocol, enabled)
+       VALUES (?, ?, ?, ?, ?, ?)`,
+      [
+        id,
+        input.name.trim(),
+        input.url.trim(),
+        input.sourceType,
+        input.defaultProtocol,
+        input.enabled === false ? 0 : 1,
+      ],
     );
     this.scheduleSave();
     return this.listSources().find((s) => s.id === id)!;
@@ -786,7 +1007,6 @@ export class ProxyDatabase {
         entry.checkedAt ?? new Date().toISOString(),
       ],
     );
-    // Keep check_history bounded to latest 5000 entries
     this.db.run(
       `DELETE FROM check_history WHERE id NOT IN (SELECT id FROM check_history ORDER BY id DESC LIMIT 5000)`,
     );
@@ -842,7 +1062,7 @@ export class ProxyDatabase {
     return true;
   }
 
-  // ---- Settings & KV ----
+  // ---- Settings & Full Snapshot Backup ----
 
   getKv<T>(key: string, fallback: T): T {
     const row = this.queryOne<{ value_json: string }>(`SELECT value_json FROM app_kv WHERE key = ?`, [
@@ -863,13 +1083,117 @@ export class ProxyDatabase {
 
   getSettings(): AppSettings {
     const stored = this.getKv<Partial<AppSettings>>('app_settings', {});
-    return { ...DEFAULT_SETTINGS, ...stored };
+    return {
+      ...DEFAULT_SETTINGS,
+      ...stored,
+      gateway: {
+        ...DEFAULT_SETTINGS.gateway,
+        ...(stored.gateway ?? {}),
+      },
+      matrixTargets:
+        Array.isArray(stored.matrixTargets) && stored.matrixTargets.length > 0
+          ? stored.matrixTargets
+          : DEFAULT_SETTINGS.matrixTargets,
+      bookmarks:
+        Array.isArray(stored.bookmarks) && stored.bookmarks.length > 0
+          ? stored.bookmarks
+          : DEFAULT_SETTINGS.bookmarks,
+    };
   }
 
   updateSettings(patch: Partial<AppSettings>): AppSettings {
-    const merged = { ...this.getSettings(), ...patch };
+    const current = this.getSettings();
+    const merged: AppSettings = {
+      ...current,
+      ...patch,
+      gateway: patch.gateway ? { ...current.gateway, ...patch.gateway } : current.gateway,
+    };
     this.setKv('app_settings', merged);
     return merged;
+  }
+
+  exportFullBackup(): FullBackupSnapshot {
+    return {
+      version: '2.0.0',
+      exportedAt: new Date().toISOString(),
+      proxies: this.listProxies({ status: 'ALL', limit: 2000 }).items,
+      sources: this.listSources(),
+      workspaces: this.listWorkspaces(),
+      settings: this.getSettings(),
+    };
+  }
+
+  importFullBackup(snapshot: Partial<FullBackupSnapshot>): {
+    proxiesRestored: number;
+    sourcesRestored: number;
+    workspacesRestored: number;
+  } {
+    let proxiesRestored = 0;
+    let sourcesRestored = 0;
+    let workspacesRestored = 0;
+
+    if (Array.isArray(snapshot.proxies)) {
+      for (const p of snapshot.proxies) {
+        if (!p || !p.host || !p.port || !p.protocol) continue;
+        this.upsertProxy({
+          protocol: p.protocol,
+          host: p.host,
+          port: p.port,
+          username: p.username,
+          password: p.password,
+          countryCode: p.countryCode,
+          countryName: p.countryName,
+          region: p.region,
+          city: p.city,
+          isp: p.isp,
+          ipType: p.ipType,
+          anonymity: p.anonymity,
+          supportsHttps: p.supportsHttps,
+          status: p.status ?? 'unchecked',
+          latencyMs: p.latencyMs,
+          speedKbps: p.speedKbps,
+          siteMatrix: p.siteMatrix,
+          isFavorite: p.isFavorite,
+          alias: p.alias,
+          tags: p.tags,
+          notes: p.notes,
+          sources: p.sources,
+          checkedAt: p.lastCheckedAt,
+          incrementCheck: false,
+        });
+        proxiesRestored += 1;
+      }
+    }
+
+    if (Array.isArray(snapshot.sources)) {
+      for (const s of snapshot.sources) {
+        if (!s || !s.name || !s.url) continue;
+        this.addSource({
+          id: s.id,
+          name: s.name,
+          url: s.url,
+          sourceType: s.sourceType ?? 'text',
+          defaultProtocol: s.defaultProtocol ?? 'http',
+          enabled: s.enabled,
+        });
+        sourcesRestored += 1;
+      }
+    }
+
+    if (Array.isArray(snapshot.workspaces)) {
+      for (const w of snapshot.workspaces) {
+        if (!w || !w.name || !Array.isArray(w.tabs)) continue;
+        this.saveWorkspace({ id: w.id, name: w.name, tabs: w.tabs });
+        workspacesRestored += 1;
+      }
+    }
+
+    if (snapshot.settings && typeof snapshot.settings === 'object') {
+      this.updateSettings(snapshot.settings);
+    }
+
+    this.saveNow();
+    return { proxiesRestored, sourcesRestored, workspacesRestored };
   }
 }
 
@@ -885,4 +1209,14 @@ function safeParseJson<T>(raw: unknown, fallback: T): T {
 function safeParseJsonArray(raw: unknown): string[] {
   const parsed = safeParseJson<unknown>(raw, []);
   return Array.isArray(parsed) ? parsed.map(String) : [];
+}
+
+function safeParseJsonRecord(raw: unknown): Record<string, boolean> {
+  const parsed = safeParseJson<unknown>(raw, {});
+  if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) return {};
+  const out: Record<string, boolean> = {};
+  for (const [k, v] of Object.entries(parsed as Record<string, unknown>)) {
+    out[k] = Boolean(v);
+  }
+  return out;
 }

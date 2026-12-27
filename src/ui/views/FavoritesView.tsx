@@ -6,6 +6,7 @@ import {
   Pencil,
   RefreshCw,
   Search,
+  Server,
   Star,
 } from 'lucide-react';
 import { AppSettings, ProxyRecord } from '../../shared/types';
@@ -13,7 +14,9 @@ import { countryCodeToFlag } from '../../shared/regions';
 import { formatProxyUrl } from '../../shared/parser';
 import { api } from '../lib/api';
 import {
+  formatIpTypeLabel,
   formatRelativeTime,
+  formatSpeed,
   getPingColor,
   getStalenessBadge,
   getUptimePercent,
@@ -24,6 +27,7 @@ interface FavoritesViewProps {
   settings: AppSettings;
   onSettingsUpdated: (s: AppSettings) => void;
   onOpenInBrowserTab: (proxy: ProxyRecord) => void;
+  onPinToGateway: (proxy: ProxyRecord) => void;
   onEditProxy: (proxy: ProxyRecord) => void;
   onRecheckAllFavorites: () => void;
   onToast: (msg: string, tone?: 'success' | 'warning' | 'danger') => void;
@@ -35,6 +39,7 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
   settings,
   onSettingsUpdated,
   onOpenInBrowserTab,
+  onPinToGateway,
   onEditProxy,
   onRecheckAllFavorites,
   onToast,
@@ -47,7 +52,12 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
 
   const loadFavorites = useCallback(async () => {
     try {
-      const res = await api.listProxies({ favoritesOnly: true, limit: 500, sortBy: 'latency' });
+      const res = await api.listProxies({
+        favoritesOnly: true,
+        limit: 500,
+        sortBy: 'quality',
+        sortDir: 'desc',
+      });
       setFavorites(res.items);
     } catch {
       // ignore
@@ -71,7 +81,8 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
     return favorites.filter((p) => {
       if (activeTag !== 'ALL' && !p.tags.includes(activeTag)) return false;
       if (q) {
-        const hay = `${p.host}:${p.port} ${p.alias} ${p.countryName} ${p.city} ${p.notes} ${p.tags.join(' ')}`.toLowerCase();
+        const hay =
+          `${p.host}:${p.port} ${p.alias} ${p.countryName} ${p.city} ${p.notes} ${p.tags.join(' ')}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -116,9 +127,9 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
     <section id="view-favorites" className="page-scroll">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Proxy Yêu thích & Bộ sưu tập</h1>
+          <h1 className="page-title">Proxy Yêu thích &amp; Bộ sưu tập</h1>
           <p className="page-subtitle">
-            Các proxy yêu thích được bảo vệ khỏi dọn dẹp tự động. Gắn tên gợi nhớ, nhãn, ghi chú và mở trực tiếp vào Tab trình duyệt.
+            Các proxy yêu thích được bảo vệ khỏi dọn dẹp tự động. Gắn tên gợi nhớ, nhãn, ghi chú, ghim vào Local Gateway hoặc mở trực tiếp vào Tab trình duyệt.
           </p>
         </div>
 
@@ -169,7 +180,10 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
       </div>
 
       {/* Search & Tag Filter */}
-      <div className="panel-card" style={{ padding: 10, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' }}>
+      <div
+        className="panel-card"
+        style={{ padding: 10, flexDirection: 'row', flexWrap: 'wrap', alignItems: 'center' }}
+      >
         <div className="search-box" style={{ maxWidth: 320 }}>
           <Search size={14} className="search-icon" />
           <input
@@ -216,15 +230,21 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
           {filtered.map((p) => {
             const stale = getStalenessBadge(p);
             const uptime = getUptimePercent(p);
+            const matrixEntries = Object.entries(p.siteMatrix ?? {});
             return (
               <article key={p.id} className="fav-card">
                 <div style={{ display: 'flex', flexDirection: 'column', gap: 10 }}>
                   <div className="fav-card-top">
                     <div style={{ minWidth: 0 }}>
-                      <h3 className="fav-card-title">
-                        {p.alias || `${p.countryName} ${p.protocol.toUpperCase()}`}
-                      </h3>
-                      <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+                      <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                        <h3 className="fav-card-title" style={{ margin: 0 }}>
+                          {p.alias || `${p.countryName} ${p.protocol.toUpperCase()}`}
+                        </h3>
+                        <span className={`grade-badge grade-${p.qualityGrade}`}>
+                          {p.qualityGrade} {p.qualityScore}
+                        </span>
+                      </div>
+                      <div className="mono" style={{ fontSize: 12, color: 'var(--text-secondary)', marginTop: 2 }}>
                         {p.protocol}://{p.host}:{p.port}
                       </div>
                     </div>
@@ -238,7 +258,7 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
                     </button>
                   </div>
 
-                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6 }}>
+                  <div style={{ display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' }}>
                     <span className="badge">
                       {countryCodeToFlag(p.countryCode)} {p.countryName}
                       {p.city ? ` (${p.city})` : ''}
@@ -246,8 +266,22 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
                     <span className="badge mono" style={{ color: getPingColor(p.latencyMs) }}>
                       {p.latencyMs != null ? `${p.latencyMs} ms` : '—'}
                     </span>
+                    {p.speedKbps != null && p.speedKbps > 0 && (
+                      <span className="badge mono">{formatSpeed(p.speedKbps)}</span>
+                    )}
+                    {p.ipType && p.ipType !== 'unknown' && (
+                      <span className={`iptype-tag ${p.ipType === 'isp' ? 'iptype-isp' : 'iptype-dc'}`}>
+                        {formatIpTypeLabel(p.ipType)}
+                      </span>
+                    )}
                     <span className="badge mono">Uptime {uptime}%</span>
                     {p.supportsHttps && <span className="badge badge-success">SSL</span>}
+                    {matrixEntries.map(([k, ok]) => (
+                      <span key={k} className={`matrix-pill ${ok ? 'ok' : 'fail'}`}>
+                        {k === 'google' ? 'G' : k === 'cloudflare' ? 'CF' : k === 'youtube' ? 'YT' : k.slice(0, 2).toUpperCase()}
+                        {ok ? '✓' : '×'}
+                      </span>
+                    ))}
                     {p.tags.map((t) => (
                       <span key={t} className="badge badge-accent">
                         #{t}
@@ -259,7 +293,15 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
                 </div>
 
                 <div className="fav-card-footer">
-                  <div style={{ display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, color: 'var(--text-secondary)' }}>
+                  <div
+                    style={{
+                      display: 'flex',
+                      alignItems: 'center',
+                      gap: 6,
+                      fontSize: 12,
+                      color: 'var(--text-secondary)',
+                    }}
+                  >
                     <span className={`dot dot-${stale.tone}`} />
                     <span>
                       {p.status === 'dead'
@@ -277,6 +319,14 @@ export const FavoritesView: React.FC<FavoritesViewProps> = ({
                       title="Kiểm tra lại ngay"
                     >
                       <RefreshCw size={13} className={testingId === p.id ? 'pulse-live' : ''} />
+                    </button>
+                    <button
+                      type="button"
+                      className="btn btn-sm btn-icon"
+                      onClick={() => onPinToGateway(p)}
+                      title="Ghim làm đầu ra Local Proxy Gateway"
+                    >
+                      <Server size={13} />
                     </button>
                     <button
                       type="button"

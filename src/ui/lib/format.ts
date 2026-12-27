@@ -1,4 +1,4 @@
-import { AnonymityLevel, ProxyRecord } from '../../shared/types';
+import { AnonymityLevel, IpType, ProxyRecord, QualityGrade } from '../../shared/types';
 
 export function formatRelativeTime(iso?: string | null): string {
   if (!iso) return 'Chưa kiểm tra';
@@ -51,4 +51,33 @@ export function formatAnonymityLabel(anon: AnonymityLevel): string {
   if (anon === 'anonymous') return 'Anonymous';
   if (anon === 'transparent') return 'Transparent';
   return 'Chưa rõ';
+}
+
+export function formatSpeed(speedKbps: number | null | undefined): string {
+  if (speedKbps == null || !Number.isFinite(speedKbps) || speedKbps <= 0) return '—';
+  if (speedKbps >= 1024) {
+    return `${(speedKbps / 1024).toFixed(1)} MB/s`;
+  }
+  return `${Math.round(speedKbps)} KB/s`;
+}
+
+export function formatBytes(bytes: number): string {
+  if (!Number.isFinite(bytes) || bytes <= 0) return '0 B';
+  if (bytes < 1024) return `${Math.round(bytes)} B`;
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`;
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MB`;
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`;
+}
+
+export function formatIpTypeLabel(ipType: IpType | undefined): string {
+  if (ipType === 'isp') return 'ISP';
+  if (ipType === 'datacenter') return 'DC';
+  return '—';
+}
+
+export function getGradeColor(grade: QualityGrade): string {
+  if (grade === 'S') return 'var(--success)';
+  if (grade === 'A') return 'var(--accent)';
+  if (grade === 'B') return 'var(--warning)';
+  return 'var(--text-muted)';
 }

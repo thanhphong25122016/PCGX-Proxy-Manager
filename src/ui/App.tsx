@@ -1,38 +1,58 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import {
   Activity,
   AppWindow,
   Globe,
+  LayoutGrid,
   Menu,
   Moon,
   Radar,
   RefreshCw,
+  Search,
+  Server,
+  Settings,
   Star,
   Sun,
 } from 'lucide-react';
 import {
   AppSettings,
+  BenchmarkProgress,
+  DashboardAnalytics,
   DashboardStats,
+  GatewayStatus,
   ProxyRecord,
   RecheckProgress,
+  RegionCode,
   ScanProgress,
 } from '../shared/types';
 import { api, connectRealtime, initApiBase, isDesktopMode } from './lib/api';
 import { formatRelativeTime } from './lib/format';
-import { ImportModal } from './components/ImportModal';
+import { CommandPalette, CommandPaletteAction } from './components/CommandPalette';
 import { EditFavoriteModal } from './components/EditFavoriteModal';
-import { DirectoryView } from './views/DirectoryView';
-import { HarvesterView } from './views/HarvesterView';
+import { ImportModal } from './components/ImportModal';
+import { BrowserCommandSignal, BrowserView } from './views/BrowserView';
+import { DashboardView } from './views/DashboardView';
+import { DirectoryPreset, DirectoryView } from './views/DirectoryView';
 import { FavoritesView } from './views/FavoritesView';
+import { GatewayView } from './views/GatewayView';
+import { HarvesterView } from './views/HarvesterView';
 import { RecheckView } from './views/RecheckView';
-import { BrowserView } from './views/BrowserView';
+import { SettingsView } from './views/SettingsView';
 
-type ViewId = 'directory' | 'harvester' | 'favorites' | 'recheck' | 'browser';
+type ViewId =
+  | 'dashboard'
+  | 'directory'
+  | 'harvester'
+  | 'favorites'
+  | 'recheck'
+  | 'gateway'
+  | 'browser'
+  | 'settings';
 
 interface ToastItem {
   id: number;
   message: string;
-  tone: 'success' | 'warning' | 'danger';
+  tone: 'info' | 'success' | 'warning' | 'danger';
 }
 
 const EMPTY_STATS: DashboardStats = {
@@ -40,6 +60,11 @@ const EMPTY_STATS: DashboardStats = {
   aliveProxies: 0,
   deadProxies: 0,
   favoriteProxies: 0,
+  gradeSCount: 0,
+  gradeACount: 0,
+  ispCount: 0,
+  avgLatencyMs: null,
+  avgSpeedKbps: null,
   staleCount30m: 0,
   staleCount2h: 0,
   staleCount6h: 0,
@@ -47,6 +72,7 @@ const EMPTY_STATS: DashboardStats = {
   realIp: null,
   lastScanAt: null,
   autoRecheckFavoritesMinutes: 0,
+  autoHarvestIntervalMinutes: 0,
 };
 
 const EMPTY_SCAN: ScanProgress = {
@@ -81,17 +107,55 @@ const EMPTY_RECHECK: RecheckProgress = {
   results: [],
 };
 
+const EMPTY_BENCHMARK: BenchmarkProgress = {
+  running: false,
+  total: 0,
+  completed: 0,
+  succeeded: 0,
+  failed: 0,
+  startedAt: null,
+  finishedAt: null,
+};
+
 const DEFAULT_SETTINGS: AppSettings = {
   autoRecheckFavoritesMinutes: 0,
+  autoHarvestIntervalMinutes: 0,
+  autoCleanDeadAfterFailures: 3,
   defaultStaleThresholdMinutes: 120,
   defaultConcurrency: 60,
   defaultTcpTimeoutMs: 2500,
   defaultRequestTimeoutMs: 6000,
+  minimizeToTray: true,
+  autoDisableSystemProxyOnExit: true,
+  homeUrl: 'https://whoer.net',
+  customJudges: [],
+  matrixTargets: [
+    { key: 'google', label: 'Google', url: 'https://www.google.com/generate_204' },
+    { key: 'cloudflare', label: 'Cloudflare', url: 'https://1.1.1.1/cdn-cgi/trace' },
+    { key: 'youtube', label: 'YouTube', url: 'https://www.youtube.com/generate_204' },
+  ],
+  bookmarks: [
+    { id: 'bm-whoer', label: 'Whoer IP', url: 'https://whoer.net' },
+    { id: 'bm-ipinfo', label: 'IPInfo', url: 'https://ipinfo.io' },
+    { id: 'bm-browserleaks', label: 'BrowserLeaks', url: 'https://browserleaks.com/webrtc' },
+    { id: 'bm-google', label: 'Google', url: 'https://www.google.com' },
+  ],
+  gateway: {
+    enabled: false,
+    httpPort: 10808,
+    socksPort: 10809,
+    routingMode: 'sticky',
+    poolFilter: 'grade-sa',
+    rotateIntervalMinutes: 5,
+    rotateEveryRequests: 25,
+    autoFailover: true,
+    pinnedProxyId: null,
+  },
 };
 
 export const App: React.FC = () => {
   const desktop = isDesktopMode();
-  const [activeView, setActiveView] = useState<ViewId>('directory');
+  const [activeView, setActiveView] = useState<ViewId>('dashboard');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [theme, setTheme] = useState<'dark' | 'light'>(() => {
     const saved = localStorage.getItem('pcgx-theme');
@@ -99,8 +163,11 @@ export const App: React.FC = () => {
   });
 
   const [stats, setStats] = useState<DashboardStats>(EMPTY_STATS);
+  const [analytics, setAnalytics] = useState<DashboardAnalytics | null>(null);
   const [scanProgress, setScanProgress] = useState<ScanProgress>(EMPTY_SCAN);
   const [recheckProgress, setRecheckProgress] = useState<RecheckProgress>(EMPTY_RECHECK);
+  const [benchmarkProgress, setBenchmarkProgress] = useState<BenchmarkProgress>(EMPTY_BENCHMARK);
+  const [gatewayStatus, setGatewayStatus] = useState<GatewayStatus | null>(null);
   const [settings, setSettings] = useState<AppSettings>(DEFAULT_SETTINGS);
   const [aliveProxies, setAliveProxies] = useState<ProxyRecord[]>([]);
   const [refreshSignal, setRefreshSignal] = useState(0);
@@ -108,8 +175,11 @@ export const App: React.FC = () => {
   const [activeTabProxyIds, setActiveTabProxyIds] = useState<string[]>([]);
 
   const [showImport, setShowImport] = useState(false);
+  const [cmdPaletteOpen, setCmdPaletteOpen] = useState(false);
   const [editingProxy, setEditingProxy] = useState<ProxyRecord | null>(null);
   const [pendingOpenProxy, setPendingOpenProxy] = useState<ProxyRecord | null>(null);
+  const [directoryPreset, setDirectoryPreset] = useState<DirectoryPreset | null>(null);
+  const [browserCommand, setBrowserCommand] = useState<BrowserCommandSignal | null>(null);
   const [recheckInitScope, setRecheckInitScope] = useState<
     'stale' | 'favorites' | 'all' | 'ids' | 'adhoc' | undefined
   >(undefined);
@@ -120,27 +190,39 @@ export const App: React.FC = () => {
     localStorage.setItem('pcgx-theme', theme);
   }, [theme]);
 
+  // Global Ctrl+K / Cmd+K Command Palette shortcut
+  useEffect(() => {
+    const onKeyDown = (e: KeyboardEvent) => {
+      if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') {
+        e.preventDefault();
+        setCmdPaletteOpen((prev) => !prev);
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => window.removeEventListener('keydown', onKeyDown);
+  }, []);
+
   const pushToast = useCallback(
-    (message: string, tone: 'success' | 'warning' | 'danger' = 'success') => {
+    (message: string, tone: 'info' | 'success' | 'warning' | 'danger' = 'success') => {
       const id = Date.now() + Math.floor(Math.random() * 1000);
       setToasts((prev) => [...prev.slice(-3), { id, message, tone }]);
       window.setTimeout(() => {
         setToasts((prev) => prev.filter((t) => t.id !== id));
-      }, 3400);
+      }, 3600);
     },
     [],
   );
 
   const loadAliveProxies = useCallback(async () => {
     try {
-      const res = await api.listProxies({ status: 'ALL', sortBy: 'latency', limit: 400 });
+      const res = await api.listProxies({ status: 'ALL', sortBy: 'quality', sortDir: 'desc', limit: 400 });
       const usable = res.items
         .filter((p) => p.status !== 'dead' || p.isFavorite)
         .sort((a, b) => {
           const rank = (s: ProxyRecord['status']) => (s === 'alive' ? 0 : s === 'unchecked' ? 1 : 2);
           const diff = rank(a.status) - rank(b.status);
           if (diff !== 0) return diff;
-          return (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999);
+          return (b.qualityScore ?? 0) - (a.qualityScore ?? 0);
         });
       setAliveProxies(usable);
     } catch {
@@ -155,6 +237,9 @@ export const App: React.FC = () => {
       setStats(data.stats);
       setScanProgress(data.scan);
       setRecheckProgress(data.recheck);
+      setBenchmarkProgress(data.benchmark);
+      setGatewayStatus(data.gateway);
+      setAnalytics(data.analytics);
       setSettings(data.settings);
       await loadAliveProxies();
     } catch {
@@ -181,9 +266,14 @@ export const App: React.FC = () => {
         setRefreshSignal((s) => s + 1);
       } else if (ev.type === 'recheck:progress') {
         setRecheckProgress(ev.payload);
+      } else if (ev.type === 'benchmark:progress') {
+        setBenchmarkProgress(ev.payload);
+      } else if (ev.type === 'gateway:status') {
+        setGatewayStatus(ev.payload);
       } else if (ev.type === 'proxies:changed') {
         setRefreshSignal((s) => s + 1);
         void loadAliveProxies();
+        void api.getAnalytics().then(setAnalytics).catch(() => {});
       }
     });
 
@@ -193,8 +283,20 @@ export const App: React.FC = () => {
   const handleDataMutated = useCallback(() => {
     setRefreshSignal((s) => s + 1);
     void loadAliveProxies();
-    void api.getStats().then((d) => setStats(d.stats)).catch(() => {});
+    void api
+      .getStats()
+      .then((d) => {
+        setStats(d.stats);
+        setAnalytics(d.analytics);
+        setGatewayStatus(d.gateway);
+      })
+      .catch(() => {});
   }, [loadAliveProxies]);
+
+  const navigateView = useCallback((view: ViewId) => {
+    setActiveView(view);
+    setMobileNavOpen(false);
+  }, []);
 
   const handleOpenInBrowserTab = useCallback((proxy: ProxyRecord) => {
     setPendingOpenProxy(proxy);
@@ -202,7 +304,39 @@ export const App: React.FC = () => {
     setMobileNavOpen(false);
   }, []);
 
-  const handleQuickScan = async () => {
+  const handlePinToGateway = useCallback(
+    async (proxy: ProxyRecord) => {
+      try {
+        const st = await api.gatewayPin(proxy.id);
+        setGatewayStatus(st);
+        pushToast(
+          `Đã ghim ${proxy.host}:${proxy.port} làm đầu ra Local Gateway (127.0.0.1:${st.httpPort}).`,
+          'success',
+        );
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'Lỗi ghim proxy vào Gateway', 'danger');
+      }
+    },
+    [pushToast],
+  );
+
+  const handleStartBenchmark = useCallback(
+    async (proxyIds?: string[]) => {
+      try {
+        const prog = await api.startBenchmark({ proxyIds, limit: 25, concurrency: 8 });
+        setBenchmarkProgress(prog);
+        pushToast(
+          `Đang đo băng thông & ma trận website cho ${prog.total} proxy...`,
+          'info',
+        );
+      } catch (err) {
+        pushToast(err instanceof Error ? err.message : 'Lỗi đo tốc độ', 'danger');
+      }
+    },
+    [pushToast],
+  );
+
+  const handleQuickScan = useCallback(async () => {
     setActiveView('harvester');
     setMobileNavOpen(false);
     if (!scanProgress.running) {
@@ -214,11 +348,11 @@ export const App: React.FC = () => {
         saveAliveOnly: true,
       });
       setScanProgress(p);
-      pushToast('Đã bắt đầu quét & kiểm thử proxy tự động');
+      pushToast('Đã bắt đầu quét & kiểm thử proxy tự động', 'info');
     }
-  };
+  }, [scanProgress.running, settings, pushToast]);
 
-  const handleRecheckAllFavorites = async () => {
+  const handleRecheckAllFavorites = useCallback(async () => {
     setRecheckInitScope('favorites');
     setActiveView('recheck');
     const p = await api.startRecheck({
@@ -230,15 +364,180 @@ export const App: React.FC = () => {
       checkHttps: true,
     });
     setRecheckProgress(p);
-    pushToast(`Đang kiểm tra lại ${p.total} proxy yêu thích...`);
-  };
+    pushToast(`Đang kiểm tra lại ${p.total} proxy yêu thích...`, 'info');
+  }, [settings.defaultRequestTimeoutMs, pushToast]);
 
-  const navigateView = (view: ViewId) => {
-    setActiveView(view);
-    setMobileNavOpen(false);
-  };
+  const jumpDirectoryPreset = useCallback(
+    (patch: Omit<DirectoryPreset, 'seq'>) => {
+      setDirectoryPreset({ ...patch, seq: Date.now() });
+      navigateView('directory');
+    },
+    [navigateView],
+  );
 
-  const isModalOpen = showImport || Boolean(editingProxy);
+  // Command Palette actions list
+  const paletteActions: CommandPaletteAction[] = useMemo(
+    () => [
+      {
+        id: 'go-dashboard',
+        title: 'Mở Trung tâm Tổng quan (Dashboard)',
+        subtitle: 'Biểu đồ khu vực, độ trễ và bảng xếp hạng nguồn',
+        keywords: 'dashboard tong quan thong ke analytics',
+        run: () => navigateView('dashboard'),
+      },
+      {
+        id: 'go-directory',
+        title: 'Mở Kho Proxy Pro',
+        subtitle: 'Lọc theo khu vực, Hạng S/A, ISP, Ma trận Google/CF/YT',
+        keywords: 'kho proxy directory list table',
+        run: () => navigateView('directory'),
+      },
+      {
+        id: 'filter-grade-sa',
+        title: 'Lọc nhanh Proxy Hạng S & A',
+        subtitle: 'Mở Kho Proxy và chỉ hiển thị proxy chất lượng cao nhất',
+        keywords: 'hang s a quality score fast',
+        run: () => jumpDirectoryPreset({ grade: 'SA', region: 'ALL', ipType: 'ALL' }),
+      },
+      {
+        id: 'filter-sea',
+        title: 'Lọc nhanh Khu vực Đông Nam Á (SEA)',
+        subtitle: 'Việt Nam, Singapore, Thái Lan, Indonesia...',
+        keywords: 'sea vn sg dong nam a vietnam singapore',
+        run: () => jumpDirectoryPreset({ region: 'SEA', grade: 'ALL', ipType: 'ALL' }),
+      },
+      {
+        id: 'filter-eu',
+        title: 'Lọc nhanh Khu vực Châu Âu (EU)',
+        subtitle: 'Đức, Anh, Pháp, Hà Lan...',
+        keywords: 'eu europe chau au de gb nl',
+        run: () => jumpDirectoryPreset({ region: 'EU', grade: 'ALL', ipType: 'ALL' }),
+      },
+      {
+        id: 'filter-na',
+        title: 'Lọc nhanh Khu vực Bắc Mỹ (NA / US)',
+        subtitle: 'Mỹ, Canada...',
+        keywords: 'us na bac my usa canada',
+        run: () => jumpDirectoryPreset({ region: 'NA', grade: 'ALL', ipType: 'ALL' }),
+      },
+      {
+        id: 'go-gateway',
+        title: 'Mở Local Proxy Gateway (:10808 / :10809)',
+        subtitle: 'Quản lý cổng HTTP/SOCKS5 cục bộ & Windows System Proxy',
+        keywords: 'gateway local socks5 http system proxy 10808',
+        run: () => navigateView('gateway'),
+      },
+      {
+        id: 'gw-toggle',
+        title: gatewayStatus?.running ? 'Dừng Local Proxy Gateway' : 'Khởi chạy Local Proxy Gateway ngay',
+        subtitle: gatewayStatus?.running
+          ? `Đang chạy tại 127.0.0.1:${gatewayStatus.httpPort}`
+          : 'Mở cổng cục bộ 127.0.0.1:10808 & :10809',
+        keywords: 'start stop bat tat gateway',
+        run: () => {
+          const call = gatewayStatus?.running ? api.gatewayStop() : api.gatewayStart();
+          void call
+            .then((st) => {
+              setGatewayStatus(st);
+              pushToast(
+                st.running ? `Gateway đã chạy tại :${st.httpPort}` : 'Đã dừng Local Gateway.',
+                'success',
+              );
+            })
+            .catch((e) => pushToast(e instanceof Error ? e.message : 'Lỗi Gateway', 'danger'));
+        },
+      },
+      {
+        id: 'gw-rotate',
+        title: 'Xoay IP đầu ra Local Gateway ngay',
+        subtitle: 'Chuyển lập tức sang proxy sống tiếp theo trong pool',
+        keywords: 'rotate xoay ip gateway',
+        run: () => {
+          void api
+            .gatewayRotate()
+            .then((r) => {
+              setGatewayStatus(r.status);
+              pushToast(
+                r.activeProxy
+                  ? `Gateway đã xoay sang ${r.activeProxy.host}:${r.activeProxy.port}`
+                  : 'Không có proxy khả dụng trong pool.',
+                r.activeProxy ? 'success' : 'warning',
+              );
+            })
+            .catch(() => {});
+        },
+      },
+      {
+        id: 'go-browser-split',
+        title: 'Mở Trình duyệt Đa Tab — Chế độ Split-View',
+        subtitle: 'Chia đôi 2 màn hình chạy 2 IP & Cookie độc lập song song',
+        shortcut: 'Alt+S',
+        keywords: 'split view chia doi browser trinh duyet',
+        run: () => {
+          navigateView('browser');
+          setBrowserCommand({ action: 'split', seq: Date.now() });
+        },
+      },
+      {
+        id: 'browser-incognito',
+        title: 'Mở Tab Ẩn danh mới (RAM-only)',
+        subtitle: 'Không lưu Cookie/Cache xuống ổ đĩa',
+        shortcut: 'Alt+Shift+N',
+        keywords: 'incognito an danh tab',
+        run: () => {
+          navigateView('browser');
+          setBrowserCommand({ action: 'new-incognito', seq: Date.now() });
+        },
+      },
+      {
+        id: 'quick-scan',
+        title: 'Quét & Kiểm thử Proxy mới từ Internet',
+        subtitle: 'Thu thập và kiểm tra sống/chết tự động từ 16+ nguồn',
+        keywords: 'scan harvest quet tim proxy',
+        run: () => void handleQuickScan(),
+      },
+      {
+        id: 'run-benchmark',
+        title: 'Đo Tốc độ Băng thông & Ma trận Website đích',
+        subtitle: 'Đo KB/s và kiểm tra mở khóa Google / Cloudflare / YouTube',
+        keywords: 'benchmark speed test matrix toc do',
+        run: () => void handleStartBenchmark(),
+      },
+      {
+        id: 'go-recheck',
+        title: 'Mở Kiểm tra lại Proxy cũ (Stale Re-check)',
+        subtitle: `Hiện có ${stats.staleCount2h} proxy quá 2 giờ chưa kiểm tra`,
+        keywords: 'recheck stale kiem tra lai',
+        run: () => navigateView('recheck'),
+      },
+      {
+        id: 'go-settings',
+        title: 'Mở Cài đặt Hệ thống & Sao lưu JSON',
+        subtitle: 'Lịch quét tự động, System Tray, Backup/Restore toàn bộ',
+        keywords: 'settings cai dat backup restore tray',
+        run: () => navigateView('settings'),
+      },
+      {
+        id: 'toggle-theme',
+        title: theme === 'dark' ? 'Chuyển sang Giao diện Sáng (Light)' : 'Chuyển sang Giao diện Tối (Dark)',
+        subtitle: 'Đổi tông màu toàn ứng dụng',
+        keywords: 'theme dark light sang toi',
+        run: () => setTheme((t) => (t === 'dark' ? 'light' : 'dark')),
+      },
+    ],
+    [
+      navigateView,
+      jumpDirectoryPreset,
+      gatewayStatus,
+      pushToast,
+      handleQuickScan,
+      handleStartBenchmark,
+      stats.staleCount2h,
+      theme,
+    ],
+  );
+
+  const isModalOpen = showImport || Boolean(editingProxy) || cmdPaletteOpen;
 
   return (
     <div className="app-shell">
@@ -256,11 +555,38 @@ export const App: React.FC = () => {
           <div className="brand-mark">PX</div>
           <span className="brand-title">PCGX Proxy Manager</span>
           <span className="runtime-pill">
-            {desktop ? 'Windows Desktop (Chromium)' : 'Web Mode'}
+            {desktop ? 'v2.0 Desktop' : 'v2.0 Web'}
           </span>
         </div>
 
         <div className="header-actions">
+          <button
+            id="btn-cmd-palette"
+            type="button"
+            className="cmdk-trigger"
+            onClick={() => setCmdPaletteOpen(true)}
+            title="Mở bảng lệnh nhanh (Ctrl+K)"
+          >
+            <Search size={13} />
+            <span>Tìm lệnh nhanh...</span>
+            <span className="cmdk-kbd">Ctrl+K</span>
+          </button>
+
+          <button
+            id="btn-header-gateway"
+            type="button"
+            className={`gw-header-pill ${gatewayStatus?.running ? 'live' : ''}`}
+            onClick={() => navigateView('gateway')}
+            title="Trạng thái Local Proxy Gateway"
+          >
+            <span
+              className={`dot ${gatewayStatus?.running ? 'dot-success pulse-live' : 'dot-muted'}`}
+            />
+            <span className="mono">
+              {gatewayStatus?.running ? `GW :${gatewayStatus.httpPort}` : 'GW: Tắt'}
+            </span>
+          </button>
+
           <div className="status-strip">
             <span className="status-metric">
               <span className="dot dot-success" />
@@ -269,13 +595,14 @@ export const App: React.FC = () => {
             </span>
             <span className="status-sep" />
             <span className="status-metric">
-              <span className="dot dot-warning" />
-              <span>Cần check (&gt;2h):</span>
-              <strong className="mono">{stats.staleCount2h}</strong>
+              <span>S/A:</span>
+              <strong className="mono" style={{ color: 'var(--accent)' }}>
+                {stats.gradeSCount + stats.gradeACount}
+              </strong>
             </span>
             <span className="status-sep" />
             <span className="status-metric">
-              <span>★ Yêu thích:</span>
+              <span>★</span>
               <strong className="mono">{stats.favoriteProxies}</strong>
             </span>
           </div>
@@ -297,7 +624,7 @@ export const App: React.FC = () => {
             onClick={() => void handleQuickScan()}
           >
             <RefreshCw size={14} className={scanProgress.running ? 'pulse-live' : ''} />
-            <span>{scanProgress.running ? 'Đang quét...' : 'Quét & Test ngay'}</span>
+            <span>{scanProgress.running ? 'Đang quét...' : 'Quét ngay'}</span>
           </button>
         </div>
       </header>
@@ -305,7 +632,19 @@ export const App: React.FC = () => {
       {/* Main Shell */}
       <div className="app-body">
         <nav className={`app-nav ${mobileNavOpen ? 'open' : ''}`} aria-label="Điều hướng chính">
-          <div className="nav-section-label">Quản lý Proxy</div>
+          <div className="nav-section-label">Điều hành Proxy</div>
+
+          <button
+            id="nav-dashboard"
+            type="button"
+            className={`nav-item ${activeView === 'dashboard' ? 'active' : ''}`}
+            onClick={() => navigateView('dashboard')}
+          >
+            <span className="nav-item-left">
+              <LayoutGrid size={16} />
+              <span>Tổng quan</span>
+            </span>
+          </button>
 
           <button
             id="nav-directory"
@@ -315,7 +654,7 @@ export const App: React.FC = () => {
           >
             <span className="nav-item-left">
               <Globe size={16} />
-              <span>Kho Proxy</span>
+              <span>Kho Proxy Pro</span>
             </span>
             <span className="nav-badge mono">{stats.aliveProxies}</span>
           </button>
@@ -328,7 +667,7 @@ export const App: React.FC = () => {
           >
             <span className="nav-item-left">
               <Radar size={16} />
-              <span>Dò tìm & Test</span>
+              <span>Dò tìm &amp; Test</span>
             </span>
             {scanProgress.running && <span className="dot dot-success pulse-live" />}
           </button>
@@ -362,7 +701,22 @@ export const App: React.FC = () => {
           </button>
 
           <div className="nav-divider" />
-          <div className="nav-section-label">Trình duyệt tích hợp</div>
+          <div className="nav-section-label">Định tuyến &amp; Duyệt</div>
+
+          <button
+            id="nav-gateway"
+            type="button"
+            className={`nav-item ${activeView === 'gateway' ? 'active' : ''}`}
+            onClick={() => navigateView('gateway')}
+          >
+            <span className="nav-item-left">
+              <Server size={16} />
+              <span>Local Gateway</span>
+            </span>
+            <span
+              className={`dot ${gatewayStatus?.running ? 'dot-success pulse-live' : 'dot-muted'}`}
+            />
+          </button>
 
           <button
             id="nav-browser"
@@ -377,6 +731,20 @@ export const App: React.FC = () => {
             <span className="nav-badge mono">{tabsCount}</span>
           </button>
 
+          <div className="nav-divider" />
+
+          <button
+            id="nav-settings"
+            type="button"
+            className={`nav-item ${activeView === 'settings' ? 'active' : ''}`}
+            onClick={() => navigateView('settings')}
+          >
+            <span className="nav-item-left">
+              <Settings size={16} />
+              <span>Cài đặt</span>
+            </span>
+          </button>
+
           <div className="nav-footer">
             <div className="nav-footer-row">
               <span>IP máy hiện tại</span>
@@ -389,6 +757,7 @@ export const App: React.FC = () => {
                   setStats(res.stats);
                   pushToast(
                     res.realIp ? `IP công khai: ${res.realIp}` : 'Không xác định được IP công khai',
+                    'info',
                   );
                 }}
                 title="Bấm để kiểm tra lại IP gốc của máy"
@@ -410,10 +779,32 @@ export const App: React.FC = () => {
         </nav>
 
         <main className="app-main">
+          {activeView === 'dashboard' && (
+            <DashboardView
+              stats={stats}
+              analytics={analytics}
+              gatewayStatus={gatewayStatus}
+              scanProgress={scanProgress}
+              benchmarkProgress={benchmarkProgress}
+              onNavigate={navigateView}
+              onJumpRegion={(region: RegionCode) =>
+                jumpDirectoryPreset({ region, grade: 'ALL', ipType: 'ALL' })
+              }
+              onJumpGradeSA={() => jumpDirectoryPreset({ grade: 'SA', region: 'ALL', ipType: 'ALL' })}
+              onQuickScan={() => void handleQuickScan()}
+              onStartBenchmark={() => void handleStartBenchmark()}
+              onNotify={pushToast}
+            />
+          )}
+
           {activeView === 'directory' && (
             <DirectoryView
               refreshSignal={refreshSignal}
+              preset={directoryPreset}
+              benchmarkProgress={benchmarkProgress}
               onOpenInBrowserTab={handleOpenInBrowserTab}
+              onPinToGateway={(p) => void handlePinToGateway(p)}
+              onStartBenchmark={(ids) => void handleStartBenchmark(ids)}
               onOpenImport={() => setShowImport(true)}
               onEditProxy={(p) => setEditingProxy(p)}
               onGoToHarvester={() => navigateView('harvester')}
@@ -430,7 +821,7 @@ export const App: React.FC = () => {
                   checkHttps: true,
                 });
                 setRecheckProgress(p);
-                pushToast(`Đang kiểm tra hàng loạt ${p.total} proxy đã chọn...`);
+                pushToast(`Đang kiểm tra hàng loạt ${p.total} proxy đã chọn...`, 'info');
               }}
               onToast={pushToast}
               onDataMutated={handleDataMutated}
@@ -451,6 +842,7 @@ export const App: React.FC = () => {
               settings={settings}
               onSettingsUpdated={setSettings}
               onOpenInBrowserTab={handleOpenInBrowserTab}
+              onPinToGateway={(p) => void handlePinToGateway(p)}
               onEditProxy={(p) => setEditingProxy(p)}
               onRecheckAllFavorites={() => void handleRecheckAllFavorites()}
               onToast={pushToast}
@@ -470,6 +862,23 @@ export const App: React.FC = () => {
             />
           )}
 
+          {activeView === 'gateway' && (
+            <GatewayView
+              gatewayStatus={gatewayStatus}
+              onStatusUpdated={setGatewayStatus}
+              onNotify={pushToast}
+            />
+          )}
+
+          {activeView === 'settings' && (
+            <SettingsView
+              settings={settings}
+              onSettingsUpdated={setSettings}
+              onBackupRestored={handleDataMutated}
+              onNotify={pushToast}
+            />
+          )}
+
           {/* Keep BrowserView mounted so desktop/web tab state persists seamlessly when switching views */}
           <div
             style={{
@@ -482,9 +891,12 @@ export const App: React.FC = () => {
             <BrowserView
               isActiveView={activeView === 'browser'}
               isModalOpen={isModalOpen}
+              settings={settings}
+              onSettingsUpdated={setSettings}
               aliveProxies={aliveProxies}
               pendingOpenProxy={pendingOpenProxy}
               onPendingOpenHandled={() => setPendingOpenProxy(null)}
+              commandSignal={browserCommand}
               onTabsCountChange={setTabsCount}
               onTabProxyIdsChange={setActiveTabProxyIds}
               onToast={pushToast}
@@ -493,13 +905,19 @@ export const App: React.FC = () => {
         </main>
       </div>
 
-      {/* Modals */}
+      {/* Modals & Command Palette */}
+      <CommandPalette
+        open={cmdPaletteOpen}
+        actions={paletteActions}
+        onClose={() => setCmdPaletteOpen(false)}
+      />
+
       {showImport && (
         <ImportModal
           onClose={() => setShowImport(false)}
           onImported={(count, alive) => {
             handleDataMutated();
-            pushToast(`Đã nhập ${count} proxy (${alive} sống sau kiểm thử)`);
+            pushToast(`Đã nhập ${count} proxy (${alive} sống sau kiểm thử)`, 'success');
           }}
         />
       )}
@@ -510,7 +928,7 @@ export const App: React.FC = () => {
           onClose={() => setEditingProxy(null)}
           onSaved={() => {
             handleDataMutated();
-            pushToast('Đã lưu thông tin & ghi chú proxy');
+            pushToast('Đã lưu thông tin & ghi chú proxy', 'success');
           }}
         />
       )}
@@ -519,7 +937,18 @@ export const App: React.FC = () => {
       <div className="toast-stack" role="status" aria-live="polite">
         {toasts.map((t) => (
           <div key={t.id} className="toast-item">
-            <span className={`dot dot-${t.tone}`} />
+            <span
+              className={`dot ${
+                t.tone === 'danger'
+                  ? 'dot-danger'
+                  : t.tone === 'warning'
+                    ? 'dot-warning'
+                    : t.tone === 'info'
+                      ? 'dot-muted'
+                      : 'dot-success'
+              }`}
+              style={t.tone === 'info' ? { background: 'var(--accent)' } : undefined}
+            />
             <span>{t.message}</span>
           </div>
         ))}

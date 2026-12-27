@@ -1,6 +1,7 @@
 import { EventEmitter } from 'node:events';
 import {
   AppSettings,
+  BenchmarkProgress,
   DashboardStats,
   ProxyCandidate,
   ProxyFilterQuery,
@@ -19,37 +20,46 @@ import {
 import { formatProxyUrl, makeProxyId, parseProxyText } from '../shared/parser';
 import { countryCodeToFlag } from '../shared/regions';
 import { ProxyDatabase } from './db/database';
+import { LocalProxyGateway } from './gateway/localGateway';
 import { lookupGeo } from './geo/geoip';
 import {
   fetchFromSource,
   sortSourcesByReliability,
 } from './harvester/harvester';
+import { benchmarkProxy } from './tester/benchmark';
 import { detectRealPublicIp, verifyProxy } from './tester/verifier';
 
 const MAX_RECENT_LOGS = 120;
 
 export class ProxyManagerEngine extends EventEmitter {
   readonly db: ProxyDatabase;
+  readonly gateway: LocalProxyGateway;
   private realIp: string | null = null;
   private scanAbort: AbortController | null = null;
   private scanPaused = false;
   private scanResumeResolvers: Array<() => void> = [];
   private recheckAbort: AbortController | null = null;
+  private benchmarkAbort: AbortController | null = null;
   private autoRecheckTimer: NodeJS.Timeout | null = null;
+  private autoHarvestTimer: NodeJS.Timeout | null = null;
 
   private scanProgress: ScanProgress = this.createIdleScanProgress();
   private recheckProgress: RecheckProgress = this.createIdleRecheckProgress();
+  private benchmarkProgress: BenchmarkProgress = this.createIdleBenchmarkProgress();
 
   constructor(db: ProxyDatabase) {
     super();
     this.db = db;
-    this.configureAutoRecheckTimer();
+    this.gateway = new LocalProxyGateway(db);
+    this.gateway.on('status', (status) => {
+      this.emitRealtime({ type: 'gateway:status', payload: status });
+    });
+    this.configureSchedulers();
   }
 
   static async create(dbPath: string | null): Promise<ProxyManagerEngine> {
     const db = await ProxyDatabase.open(dbPath);
     const engine = new ProxyManagerEngine(db);
-    // Warm up real public IP detection asynchronously without blocking startup
     void engine.refreshRealIp();
     return engine;
   }
@@ -91,6 +101,18 @@ export class ProxyManagerEngine extends EventEmitter {
       revived: 0,
       newlyDead: 0,
       results: [],
+    };
+  }
+
+  private createIdleBenchmarkProgress(): BenchmarkProgress {
+    return {
+      running: false,
+      total: 0,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      startedAt: null,
+      finishedAt: null,
     };
   }
 
@@ -136,21 +158,32 @@ export class ProxyManagerEngine extends EventEmitter {
     return { ...this.recheckProgress, results: [...this.recheckProgress.results] };
   }
 
+  getBenchmarkProgress(): BenchmarkProgress {
+    return { ...this.benchmarkProgress };
+  }
+
   updateSettings(patch: Partial<AppSettings>): AppSettings {
     const updated = this.db.updateSettings(patch);
-    this.configureAutoRecheckTimer();
+    this.configureSchedulers();
     this.emitStats();
     return updated;
   }
 
-  private configureAutoRecheckTimer(): void {
+  private configureSchedulers(): void {
     if (this.autoRecheckTimer) {
       clearInterval(this.autoRecheckTimer);
       this.autoRecheckTimer = null;
     }
+    if (this.autoHarvestTimer) {
+      clearInterval(this.autoHarvestTimer);
+      this.autoHarvestTimer = null;
+    }
+
     const settings = this.db.getSettings();
-    const mins = settings.autoRecheckFavoritesMinutes;
-    if (mins && mins >= 5) {
+
+    // 1. Periodic Favorites Health Re-check
+    const recheckMins = settings.autoRecheckFavoritesMinutes;
+    if (recheckMins && recheckMins >= 5) {
       this.autoRecheckTimer = setInterval(() => {
         if (!this.scanProgress.running && !this.recheckProgress.running) {
           void this.startRecheck({
@@ -162,8 +195,28 @@ export class ProxyManagerEngine extends EventEmitter {
             checkHttps: true,
           });
         }
-      }, mins * 60_000);
+      }, recheckMins * 60_000);
       this.autoRecheckTimer.unref?.();
+    }
+
+    // 2. Periodic Auto-Harvest + Dead Cleanup
+    const harvestMins = settings.autoHarvestIntervalMinutes;
+    if (harvestMins && harvestMins >= 30) {
+      this.autoHarvestTimer = setInterval(() => {
+        if (!this.scanProgress.running && !this.recheckProgress.running) {
+          if (settings.autoCleanDeadAfterFailures > 0) {
+            this.db.cleanDeadProxies(true, settings.autoCleanDeadAfterFailures);
+          }
+          void this.startScan({
+            concurrency: settings.defaultConcurrency,
+            tcpTimeoutMs: settings.defaultTcpTimeoutMs,
+            requestTimeoutMs: settings.defaultRequestTimeoutMs,
+            checkHttps: true,
+            saveAliveOnly: true,
+          });
+        }
+      }, harvestMins * 60_000);
+      this.autoHarvestTimer.unref?.();
     }
   }
 
@@ -1005,13 +1058,158 @@ export class ProxyManagerEngine extends EventEmitter {
     return candidates[0];
   }
 
+  // =========================================================
+  // DEEP BENCHMARK: BANDWIDTH SPEED + TARGET SITE MATRIX
+  // =========================================================
+
+  async benchmarkSingleProxy(proxyId: string): Promise<ProxyRecord | null> {
+    const proxy = this.db.getProxyById(proxyId);
+    if (!proxy) return null;
+
+    const settings = this.db.getSettings();
+    const result = await benchmarkProxy(proxy, {
+      matrixTargets: settings.matrixTargets,
+      timeoutMs: Math.max(settings.defaultRequestTimeoutMs, 7000),
+      measureSpeed: true,
+    });
+
+    const updated = this.db.upsertProxy({
+      protocol: proxy.protocol,
+      host: proxy.host,
+      port: proxy.port,
+      status: proxy.status === 'dead' && result.reachableCount > 0 ? 'alive' : proxy.status,
+      speedKbps: result.speedKbps ?? proxy.speedKbps,
+      siteMatrix: result.siteMatrix,
+      incrementCheck: false,
+    });
+
+    this.db.saveNow();
+    this.emitRealtime({ type: 'proxies:changed', payload: { reason: 'benchmark-single' } });
+    this.emitStats();
+    return updated;
+  }
+
+  async startBenchmark(options?: {
+    proxyIds?: string[];
+    limit?: number;
+    concurrency?: number;
+  }): Promise<BenchmarkProgress> {
+    if (this.benchmarkProgress.running) {
+      return this.getBenchmarkProgress();
+    }
+
+    let targets: ProxyRecord[] = [];
+    if (options?.proxyIds && options.proxyIds.length > 0) {
+      targets = options.proxyIds
+        .map((id) => this.db.getProxyById(id))
+        .filter((p): p is ProxyRecord => Boolean(p));
+    } else {
+      targets = this.db.listProxies({
+        status: 'alive',
+        sortBy: 'quality',
+        sortDir: 'desc',
+        limit: Math.min(options?.limit ?? 30, 200),
+      }).items;
+    }
+
+    this.benchmarkAbort = new AbortController();
+    this.benchmarkProgress = {
+      running: true,
+      total: targets.length,
+      completed: 0,
+      succeeded: 0,
+      failed: 0,
+      startedAt: new Date().toISOString(),
+      finishedAt: null,
+    };
+    this.emitRealtime({ type: 'benchmark:progress', payload: this.getBenchmarkProgress() });
+
+    void this.executeBenchmarkBatch(targets, options?.concurrency ?? 10, this.benchmarkAbort.signal);
+    return this.getBenchmarkProgress();
+  }
+
+  stopBenchmark(): BenchmarkProgress {
+    this.benchmarkAbort?.abort();
+    return this.getBenchmarkProgress();
+  }
+
+  private async executeBenchmarkBatch(
+    targets: ProxyRecord[],
+    concurrency: number,
+    signal: AbortSignal,
+  ): Promise<void> {
+    const queue = [...targets];
+    const settings = this.db.getSettings();
+    const workersCount = Math.min(Math.max(concurrency, 1), 25);
+
+    const ticker = setInterval(() => {
+      this.emitRealtime({ type: 'benchmark:progress', payload: this.getBenchmarkProgress() });
+    }, 350);
+
+    await Promise.all(
+      Array.from({ length: Math.min(workersCount, Math.max(queue.length, 1)) }, async () => {
+        while (queue.length > 0 && !signal.aborted) {
+          const proxy = queue.shift();
+          if (!proxy) break;
+          try {
+            const res = await benchmarkProxy(proxy, {
+              matrixTargets: settings.matrixTargets,
+              timeoutMs: Math.max(settings.defaultRequestTimeoutMs, 7000),
+              measureSpeed: true,
+            });
+            this.db.upsertProxy({
+              protocol: proxy.protocol,
+              host: proxy.host,
+              port: proxy.port,
+              status: proxy.status,
+              speedKbps: res.speedKbps ?? proxy.speedKbps,
+              siteMatrix: res.siteMatrix,
+              incrementCheck: false,
+            });
+            if (res.speedKbps != null || res.reachableCount > 0) {
+              this.benchmarkProgress.succeeded += 1;
+            } else {
+              this.benchmarkProgress.failed += 1;
+            }
+          } catch {
+            this.benchmarkProgress.failed += 1;
+          } finally {
+            this.benchmarkProgress.completed += 1;
+          }
+        }
+      }),
+    );
+
+    clearInterval(ticker);
+    this.db.saveNow();
+    this.benchmarkProgress.running = false;
+    this.benchmarkProgress.finishedAt = new Date().toISOString();
+    this.emitRealtime({ type: 'benchmark:progress', payload: this.getBenchmarkProgress() });
+    this.emitRealtime({ type: 'proxies:changed', payload: { reason: 'benchmark-finished' } });
+    this.emitStats();
+  }
+
+  async shutdown(): Promise<void> {
+    try {
+      await this.gateway.stop();
+    } catch {
+      // ignore
+    }
+    this.close();
+  }
+
   close(): void {
     if (this.autoRecheckTimer) {
       clearInterval(this.autoRecheckTimer);
       this.autoRecheckTimer = null;
     }
+    if (this.autoHarvestTimer) {
+      clearInterval(this.autoHarvestTimer);
+      this.autoHarvestTimer = null;
+    }
     this.scanAbort?.abort();
     this.recheckAbort?.abort();
+    this.benchmarkAbort?.abort();
     this.db.close();
   }
 }
