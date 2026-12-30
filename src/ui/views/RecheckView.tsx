@@ -1,12 +1,11 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Activity, Play, Square, Trash2 } from 'lucide-react';
+import { Activity, Pause, Play, Square, Trash2 } from 'lucide-react';
 import {
   ProxyProtocol,
   ProxyRecord,
   RecheckConfig,
   RecheckProgress,
 } from '../../shared/types';
-import { countryCodeToFlag } from '../../shared/regions';
 import { api } from '../lib/api';
 import { formatRelativeTime, getPingColor, getUptimePercent } from '../lib/format';
 
@@ -16,15 +15,15 @@ interface RecheckViewProps {
   refreshSignal: number;
   initialScope?: 'stale' | 'favorites' | 'all' | 'ids' | 'adhoc';
   activeTabProxyIds: string[];
-  onToast: (msg: string, tone?: 'success' | 'warning' | 'danger') => void;
+  onToast: (msg: string, tone?: 'info' | 'success' | 'warning' | 'danger') => void;
   onDataMutated: () => void;
 }
 
 const TARGET_PRESETS = [
   { label: 'Mặc định (Xoay vòng Judge)', value: '' },
-  { label: 'ipify HTTPS (api.ipify.org)', value: 'https://api.ipify.org?format=json' },
   { label: 'Cloudflare Trace (1.1.1.1)', value: 'https://1.1.1.1/cdn-cgi/trace' },
-  { label: 'Google (www.google.com)', value: 'https://www.google.com' },
+  { label: 'ipify HTTPS (api.ipify.org)', value: 'https://api.ipify.org?format=json' },
+  { label: 'Google (www.google.com)', value: 'https://www.google.com/generate_204' },
 ];
 
 export const RecheckView: React.FC<RecheckViewProps> = ({
@@ -50,60 +49,81 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
     if (initialScope) setScope(initialScope);
   }, [initialScope]);
 
-  const loadCandidates = useCallback(async () => {
-    if (scope === 'adhoc') {
-      setCandidates([]);
-      return;
-    }
-    if (scope === 'ids') {
-      if (activeTabProxyIds.length === 0) {
+  const loadCandidates = useCallback(
+    async (silent = false) => {
+      if (scope === 'adhoc') {
         setCandidates([]);
         return;
       }
-      setLoadingCandidates(true);
-      try {
-        const res = await api.listProxies({ status: 'ALL', limit: 1000 });
-        const wanted = new Set(activeTabProxyIds);
-        setCandidates(res.items.filter((p) => wanted.has(p.id)));
-      } finally {
-        setLoadingCandidates(false);
+      if (scope === 'ids') {
+        if (activeTabProxyIds.length === 0) {
+          setCandidates([]);
+          return;
+        }
+        if (!silent) setLoadingCandidates(true);
+        try {
+          const res = await api.listProxies({ status: 'ALL', limit: 1000 });
+          const wanted = new Set(activeTabProxyIds);
+          setCandidates(res.items.filter((p) => wanted.has(p.id)));
+        } finally {
+          if (!silent) setLoadingCandidates(false);
+        }
+        return;
       }
-      return;
-    }
-    setLoadingCandidates(true);
-    try {
-      const res = await api.listProxies({
-        favoritesOnly: scope === 'favorites' ? true : undefined,
-        staleMinMinutes: scope === 'stale' ? thresholdMinutes : undefined,
-        sortBy: 'lastChecked',
-        sortDir: 'asc',
-        limit: 500,
-      });
-      setCandidates(res.items);
-    } finally {
-      setLoadingCandidates(false);
-    }
-  }, [scope, thresholdMinutes, activeTabProxyIds]);
+      if (!silent) setLoadingCandidates(true);
+      try {
+        const res = await api.listProxies({
+          status: scope === 'stale' ? 'alive' : 'ALL',
+          favoritesOnly: scope === 'favorites' ? true : undefined,
+          staleMinMinutes: scope === 'stale' ? thresholdMinutes : undefined,
+          sortBy: 'lastChecked',
+          sortDir: 'asc',
+          limit: 500,
+        });
+        setCandidates(res.items);
+      } finally {
+        if (!silent) setLoadingCandidates(false);
+      }
+    },
+    [scope, thresholdMinutes, activeTabProxyIds],
+  );
 
   useEffect(() => {
-    void loadCandidates();
-  }, [loadCandidates, refreshSignal, recheckProgress.finishedAt]);
+    void loadCandidates(false);
+  }, [loadCandidates]);
 
-  const handleRunRecheck = async () => {
-    if (scope === 'adhoc' && !adhocText.trim()) {
+  useEffect(() => {
+    if (refreshSignal > 0 || recheckProgress.finishedAt) {
+      void loadCandidates(true);
+    }
+  }, [refreshSignal, recheckProgress.finishedAt, loadCandidates]);
+
+  const handleRunRecheck = async (overrideScope?: RecheckConfig['scope']) => {
+    const activeScope = overrideScope ?? scope;
+    if (overrideScope) setScope(overrideScope);
+
+    if (activeScope === 'adhoc' && !adhocText.trim()) {
       onToast('Vui lòng dán danh sách proxy cần test nhanh', 'warning');
       return;
     }
-    if (scope === 'ids' && activeTabProxyIds.length === 0) {
+    if (activeScope === 'ids' && activeTabProxyIds.length === 0) {
       onToast('Hiện chưa có Tab trình duyệt nào đang gán Proxy', 'warning');
       return;
     }
+    if (!overrideScope && activeScope !== 'adhoc' && candidates.length === 0) {
+      onToast(
+        'Không có proxy nào trong nhóm đang chọn — hãy hạ ngưỡng thời gian hoặc chọn "Toàn bộ Kho Proxy".',
+        'warning',
+      );
+      return;
+    }
+
     try {
       const p = await api.startRecheck({
-        scope,
+        scope: activeScope,
         staleThresholdMinutes: thresholdMinutes,
-        proxyIds: scope === 'ids' ? activeTabProxyIds : undefined,
-        adhocText: scope === 'adhoc' ? adhocText : undefined,
+        proxyIds: activeScope === 'ids' ? activeTabProxyIds : undefined,
+        adhocText: activeScope === 'adhoc' ? adhocText : undefined,
         defaultProtocol: adhocProto,
         targetUrl,
         concurrency,
@@ -111,25 +131,45 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
         checkHttps: true,
       });
       onRecheckProgressChange(p);
-      onToast(`Đang kiểm tra lại ${p.total} proxy...`);
+      if (p.total === 0) {
+        onToast('Không tìm thấy proxy nào khớp điều kiện để kiểm tra lại.', 'warning');
+      } else {
+        onToast(`Đang kiểm tra lại ${p.total} proxy...`, 'info');
+      }
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Lỗi khởi chạy kiểm tra lại', 'danger');
     }
   };
 
+  const handlePauseResume = async () => {
+    try {
+      const p = recheckProgress.paused ? await api.resumeRecheck() : await api.pauseRecheck();
+      onRecheckProgressChange(p);
+      onToast(p.paused ? 'Đã tạm dừng phiên kiểm tra lại' : 'Đã tiếp tục phiên kiểm tra lại', 'warning');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Lỗi tạm dừng kiểm tra lại', 'danger');
+    }
+  };
+
   const handleStop = async () => {
-    const p = await api.stopRecheck();
-    onRecheckProgressChange(p);
+    try {
+      const p = await api.stopRecheck();
+      onRecheckProgressChange(p);
+      onToast('Đã dừng hẳn phiên kiểm tra lại', 'warning');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Lỗi dừng kiểm tra lại', 'danger');
+    }
   };
 
   const handleCleanDead = async () => {
     const res = await api.cleanDeadProxies(true);
     onDataMutated();
-    await loadCandidates();
+    await loadCandidates(false);
     onToast(
       res.removed > 0
         ? `Đã dọn ${res.removed} proxy chết (vẫn giữ nguyên nhóm Yêu thích ★)`
         : 'Không có proxy chết nào ngoài Yêu thích cần dọn',
+      res.removed > 0 ? 'success' : 'info',
     );
   };
 
@@ -142,7 +182,7 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
     <section id="view-recheck" className="page-scroll">
       <div className="page-header">
         <div>
-          <h1 className="page-title">Tab Kiểm tra lại Proxy (Health Check & Stale Re-check)</h1>
+          <h1 className="page-title">Tab Kiểm tra lại Proxy (Health Check &amp; Stale Re-check)</h1>
           <p className="page-subtitle">
             Chủ động kiểm tra lại những proxy đã lâu không sử dụng, nhóm Yêu thích hoặc proxy đang gắn trên các Tab trình duyệt, so sánh biến động độ trễ Trước/Sau và dọn sạch proxy chết.
           </p>
@@ -168,10 +208,16 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
               </span>
             </button>
           ) : (
-            <button type="button" className="btn btn-danger" onClick={() => void handleStop()}>
-              <Square size={14} />
-              <span>Dừng kiểm tra</span>
-            </button>
+            <>
+              <button type="button" className="btn" onClick={() => void handlePauseResume()}>
+                {recheckProgress.paused ? <Play size={14} /> : <Pause size={14} />}
+                <span>{recheckProgress.paused ? 'Tiếp tục' : 'Tạm dừng'}</span>
+              </button>
+              <button type="button" className="btn btn-danger" onClick={() => void handleStop()}>
+                <Square size={14} />
+                <span>Dừng hẳn</span>
+              </button>
+            </>
           )}
         </div>
       </div>
@@ -190,11 +236,11 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
               onChange={(e) => setScope(e.target.value as RecheckConfig['scope'])}
             >
               <option value="stale">Proxy lâu chưa dùng / quá hạn kiểm tra</option>
+              <option value="all">Toàn bộ Kho Proxy</option>
               <option value="favorites">Toàn bộ nhóm Proxy Yêu thích (★)</option>
               <option value="ids">
                 Proxy đang gắn trên các Tab trình duyệt ({activeTabProxyIds.length})
               </option>
-              <option value="all">Toàn bộ Kho Proxy</option>
               <option value="adhoc">Test nhanh danh sách tự dán (Ad-hoc)</option>
             </select>
           </div>
@@ -210,6 +256,8 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
               onChange={(e) => setThresholdMinutes(Number(e.target.value))}
               disabled={scope !== 'stale'}
             >
+              <option value={5}>Quá 5 phút</option>
+              <option value={15}>Quá 15 phút</option>
               <option value={30}>Quá 30 phút</option>
               <option value={120}>Quá 2 giờ</option>
               <option value={360}>Quá 6 giờ</option>
@@ -226,7 +274,7 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
               id="recheck-target"
               className="input mono"
               type="text"
-              placeholder="VD: https://www.google.com"
+              placeholder="VD: https://www.google.com/generate_204"
               value={targetUrl}
               onChange={(e) => setTargetUrl(e.target.value)}
             />
@@ -306,18 +354,35 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
       {/* Live / Latest Diff Summary */}
       {(recheckProgress.running || recheckProgress.results.length > 0) && (
         <div className="panel-card">
-          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10 }}>
+          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 10, flexWrap: 'wrap' }}>
             <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
-              <Activity size={16} className={recheckProgress.running ? 'pulse-live' : ''} />
+              <Activity size={16} className={recheckProgress.running && !recheckProgress.paused ? 'pulse-live' : ''} />
               <strong>
                 {recheckProgress.running
-                  ? `Đang kiểm tra ${recheckProgress.completed} / ${recheckProgress.total} proxy...`
+                  ? recheckProgress.paused
+                    ? `Đang tạm dừng (${recheckProgress.completed} / ${recheckProgress.total} proxy)`
+                    : `Đang kiểm tra ${recheckProgress.completed} / ${recheckProgress.total} proxy...`
                   : `Kết quả phiên kiểm tra lại gần nhất (${recheckProgress.completed} proxy • Đích: ${recheckProgress.targetUrl})`}
               </strong>
             </div>
-            <span className="mono" style={{ fontWeight: 600 }}>
-              {pct}%
-            </span>
+
+            <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+              {recheckProgress.running && (
+                <>
+                  <button type="button" className="btn btn-sm" onClick={() => void handlePauseResume()}>
+                    {recheckProgress.paused ? <Play size={12} /> : <Pause size={12} />}
+                    <span>{recheckProgress.paused ? 'Tiếp tục' : 'Tạm dừng'}</span>
+                  </button>
+                  <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleStop()}>
+                    <Square size={12} />
+                    <span>Dừng hẳn</span>
+                  </button>
+                </>
+              )}
+              <span className="mono" style={{ fontWeight: 600 }}>
+                {pct}%
+              </span>
+            </div>
           </div>
 
           <div className="progress-track">
@@ -375,7 +440,8 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
                       {r.protocol.toUpperCase()}://{r.host}:{r.port}
                     </td>
                     <td>
-                      {countryCodeToFlag(r.countryCode)} {r.countryName}
+                      <span className="badge mono" style={{ marginRight: 5 }}>{r.countryCode}</span>
+                      {r.countryName}
                     </td>
                     <td>
                       <span className="badge">{r.prevStatus}</span>
@@ -438,8 +504,27 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
                 Không có proxy nào trong ngưỡng quá hạn đã chọn
               </div>
               <span style={{ fontSize: 12 }}>
-                Tất cả proxy đều vừa được kiểm tra gần đây, hoặc hãy hạ ngưỡng thời gian / chọn nhóm &ldquo;Toàn bộ Kho Proxy&rdquo;.
+                Tất cả proxy đều vừa được kiểm tra gần đây. Bạn có thể kiểm tra lại toàn bộ kho ngay hoặc hạ ngưỡng xuống 5 phút.
               </span>
+              {scope === 'stale' && (
+                <div style={{ display: 'flex', gap: 8, marginTop: 6 }}>
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-primary"
+                    onClick={() => void handleRunRecheck('all')}
+                  >
+                    <Play size={13} />
+                    <span>Kiểm tra lại Toàn bộ Kho Proxy ngay</span>
+                  </button>
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => setThresholdMinutes(5)}
+                  >
+                    Hạ ngưỡng xuống 5 phút
+                  </button>
+                </div>
+              )}
             </div>
           ) : (
             <div className="table-scroll" style={{ maxHeight: 340 }}>
@@ -463,7 +548,8 @@ export const RecheckView: React.FC<RecheckViewProps> = ({
                         {p.protocol.toUpperCase()}://{p.host}:{p.port}
                       </td>
                       <td>
-                        {countryCodeToFlag(p.countryCode)} {p.countryName}
+                        <span className="badge mono" style={{ marginRight: 5 }}>{p.countryCode}</span>
+                        {p.countryName}
                       </td>
                       <td style={{ color: 'var(--text-secondary)' }}>{formatRelativeTime(p.lastCheckedAt)}</td>
                       <td style={{ color: 'var(--text-muted)' }}>

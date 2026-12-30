@@ -9,6 +9,7 @@ export interface VerifyOptions {
   realIp: string | null;
   targetUrl?: string;
   skipTcpProbe?: boolean;
+  signal?: AbortSignal;
 }
 
 export interface VerificationResult {
@@ -34,8 +35,8 @@ const HTTP_JUDGES = [
 ];
 
 const HTTPS_JUDGES = [
+  'https://1.1.1.1/cdn-cgi/trace',
   'https://api.ipify.org?format=json',
-  'https://httpbin.org/get',
   'https://icanhazip.com',
 ];
 
@@ -61,6 +62,7 @@ function pickJudge(list: string[]): string {
 export async function detectRealPublicIp(timeoutMs = 4500): Promise<string | null> {
   const endpoints = [
     'https://api.ipify.org?format=json',
+    'https://1.1.1.1/cdn-cgi/trace',
     'https://icanhazip.com',
     'http://ip-api.com/json/?fields=query',
   ];
@@ -83,7 +85,8 @@ export async function detectRealPublicIp(timeoutMs = 4500): Promise<string | nul
   return null;
 }
 
-function extractIpFromBody(body: string): string | null {
+export function extractIpFromBody(body: string): string | null {
+  if (!body) return null;
   try {
     const json = JSON.parse(body) as Record<string, unknown>;
     const raw = json.ip ?? json.query ?? json.origin;
@@ -92,10 +95,31 @@ function extractIpFromBody(body: string): string | null {
       if (match) return match[1];
     }
   } catch {
-    // Plain text fallback
+    // Plain text / Cloudflare trace fallback
+  }
+  // Cloudflare trace format: ip=1.2.3.4
+  const cfMatch = body.match(/(?:^|\n)ip=(\d{1,3}(?:\.\d{1,3}){3})\b/);
+  if (cfMatch) return cfMatch[1];
+
+  // Plain IP response (e.g. icanhazip.com) — reject full HTML error/captive pages
+  if (/<html|<body|<head|<!doctype/i.test(body)) {
+    return null;
   }
   const match = body.match(/\b(\d{1,3}(?:\.\d{1,3}){3})\b/);
   return match ? match[1] : null;
+}
+
+/**
+ * Ensures a default judge response actually came from the judge (HTTP 2xx + valid IP payload),
+ * preventing fake HTTP 302 redirects, captive portals, or proxy HTML block pages from being
+ * marked alive or HTTPS-capable.
+ */
+export function isValidJudgeResponse(res: ProxyHttpResponse, isCustomTarget: boolean): boolean {
+  if (!res.ok) return false;
+  if (isCustomTarget) return true;
+  if (res.statusCode < 200 || res.statusCode >= 300) return false;
+  const ip = extractIpFromBody(res.body);
+  return Boolean(ip);
 }
 
 function analyzeEchoResponse(
@@ -110,7 +134,7 @@ function analyzeEchoResponse(
   ispHint?: string;
 } {
   let anonymity: AnonymityLevel = fallbackAnon;
-  let exitIp: string | null = extractIpFromBody(res.body);
+  const exitIp: string | null = extractIpFromBody(res.body);
   let countryCodeHint: string | undefined;
   let cityHint: string | undefined;
   let ispHint: string | undefined;
@@ -148,6 +172,8 @@ function analyzeEchoResponse(
   } catch {
     if (realIp && res.body.includes(realIp)) {
       anonymity = 'transparent';
+    } else if (exitIp && realIp && exitIp !== realIp && anonymity === 'unknown') {
+      anonymity = 'anonymous';
     }
   }
 
@@ -157,8 +183,8 @@ function analyzeEchoResponse(
 /**
  * Full multi-stage verification pipeline:
  * Stage 0: TCP pre-check (fast port reachability)
- * Stage 1: Protocol handshake & target/judge request + Latency
- * Stage 2: Anonymity classification & HTTPS tunnel support check
+ * Stage 1: Protocol handshake & strict judge/target validation + Latency
+ * Stage 2: Anonymity classification & real strict-TLS HTTPS tunnel check
  * Stage 3: Offline GeoIP & region resolution
  */
 export async function verifyProxy(
@@ -166,15 +192,40 @@ export async function verifyProxy(
   options: VerifyOptions,
 ): Promise<VerificationResult> {
   const customTarget = options.targetUrl?.trim();
+  const isCustom = Boolean(customTarget);
   const primaryTarget =
     customTarget ||
     (candidate.protocol === 'https' || candidate.protocol === 'socks5'
       ? pickJudge(HTTPS_JUDGES)
       : pickJudge(HTTP_JUDGES));
 
+  if (options.signal?.aborted) {
+    const geo = await lookupGeo(candidate.host, candidate);
+    return {
+      alive: false,
+      tcpPassed: false,
+      latencyMs: null,
+      supportsHttps: false,
+      anonymity: candidate.anonymityHint ?? 'unknown',
+      exitIp: null,
+      countryCode: geo.countryCode,
+      countryName: geo.countryName,
+      region: geo.region,
+      city: geo.city,
+      isp: geo.isp,
+      targetUrl: primaryTarget,
+      error: 'Aborted',
+    };
+  }
+
   // Stage 0: TCP Pre-Check
   if (!options.skipTcpProbe) {
-    const probe = await tcpProbe(candidate.host, candidate.port, options.tcpTimeoutMs);
+    const probe = await tcpProbe(
+      candidate.host,
+      candidate.port,
+      options.tcpTimeoutMs,
+      options.signal,
+    );
     if (!probe.open) {
       const geo = await lookupGeo(candidate.host, candidate);
       return {
@@ -196,21 +247,29 @@ export async function verifyProxy(
   }
 
   // Stage 1: Primary Proxy Request
-  let response = await requestViaProxy(candidate, primaryTarget, options.requestTimeoutMs);
+  let response = await requestViaProxy(candidate, primaryTarget, options.requestTimeoutMs, {
+    signal: options.signal,
+    strictTls: !isCustom && primaryTarget.startsWith('https://'),
+  });
   let usedTarget = primaryTarget;
+  let valid = isValidJudgeResponse(response, isCustom);
 
-  // If using default judges (not a custom user target) and the chosen judge failed, try one fallback judge
-  if (!response.ok && !customTarget) {
+  // If using default judges and primary failed or returned a fake/redirect page, try one fallback judge
+  if (!valid && !isCustom && !options.signal?.aborted) {
     const fallbackList = primaryTarget.startsWith('https:') ? HTTP_JUDGES : HTTPS_JUDGES;
     const fallbackUrl = pickJudge(fallbackList);
-    const retryRes = await requestViaProxy(candidate, fallbackUrl, options.requestTimeoutMs);
-    if (retryRes.ok) {
+    const retryRes = await requestViaProxy(candidate, fallbackUrl, options.requestTimeoutMs, {
+      signal: options.signal,
+      strictTls: fallbackUrl.startsWith('https://'),
+    });
+    if (isValidJudgeResponse(retryRes, false)) {
       response = retryRes;
       usedTarget = fallbackUrl;
+      valid = true;
     }
   }
 
-  if (!response.ok) {
+  if (!valid) {
     const geo = await lookupGeo(candidate.host, candidate);
     return {
       alive: false,
@@ -225,11 +284,11 @@ export async function verifyProxy(
       city: geo.city,
       isp: geo.isp,
       targetUrl: usedTarget,
-      error: response.error ?? `HTTP ${response.statusCode}`,
+      error: response.error ?? (response.statusCode ? `Invalid judge HTTP ${response.statusCode}` : 'No response'),
     };
   }
 
-  // Stage 2: Anonymity & HTTPS Tunnel Check
+  // Stage 2: Anonymity & strict TLS HTTPS Tunnel Check
   const analyzed = analyzeEchoResponse(
     response,
     options.realIp,
@@ -237,14 +296,15 @@ export async function verifyProxy(
   );
 
   let supportsHttps = usedTarget.startsWith('https://');
-  if (!supportsHttps && options.checkHttps && !customTarget) {
+  if (!supportsHttps && options.checkHttps && !isCustom && !options.signal?.aborted) {
     const sslTarget = pickJudge(HTTPS_JUDGES);
     const sslRes = await requestViaProxy(
       candidate,
       sslTarget,
       Math.min(options.requestTimeoutMs, 5000),
+      { signal: options.signal, strictTls: true },
     );
-    supportsHttps = sslRes.ok;
+    supportsHttps = isValidJudgeResponse(sslRes, false);
   }
 
   // Stage 3: GeoIP & Regional Classification

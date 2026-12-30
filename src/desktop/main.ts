@@ -4,7 +4,7 @@ import { BrowserWindow, Menu, Tray, app, ipcMain, nativeImage } from 'electron';
 import { ProxyManagerEngine } from '../core/engine';
 import { ServerInstance, startApiServer } from '../server/app';
 import { BrowserCookieItem, BrowserWorkspaceTab } from '../shared/types';
-import { DesktopTabManager, SplitViewportBounds, ViewportBounds } from './tabManager';
+import { DesktopTabManager, SplitViewportBounds, TabFailoverOptions, ViewportBounds } from './tabManager';
 
 let mainWindow: BrowserWindow | null = null;
 let engine: ProxyManagerEngine | null = null;
@@ -233,7 +233,9 @@ function registerIpcHandlers(): void {
 
   ipcMain.handle('pcgx:tabs:checkIp', (_ev, tabId: string) => tabManager?.checkIp(tabId));
 
-  ipcMain.handle('pcgx:tabs:failover', (_ev, tabId: string) => tabManager?.failover(tabId));
+  ipcMain.handle('pcgx:tabs:failover', (_ev, tabId: string, opts?: TabFailoverOptions) =>
+    tabManager?.failover(tabId, opts),
+  );
 
   ipcMain.handle('pcgx:tabs:setViewportBounds', (_ev, bounds: ViewportBounds) =>
     tabManager?.setViewportBounds(bounds),

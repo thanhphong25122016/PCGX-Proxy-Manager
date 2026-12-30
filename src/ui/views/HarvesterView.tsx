@@ -119,13 +119,23 @@ export const HarvesterView: React.FC<HarvesterViewProps> = ({
   };
 
   const handlePauseResume = async () => {
-    const p = scanProgress.paused ? await api.resumeScan() : await api.pauseScan();
-    onScanProgressChange(p);
+    try {
+      const p = scanProgress.paused ? await api.resumeScan() : await api.pauseScan();
+      onScanProgressChange(p);
+      onToast(p.paused ? 'Đã tạm dừng quét proxy' : 'Đã tiếp tục quét proxy', 'warning');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Lỗi tạm dừng/tiếp tục', 'danger');
+    }
   };
 
   const handleStop = async () => {
-    const p = await api.stopScan();
-    onScanProgressChange(p);
+    try {
+      const p = await api.stopScan();
+      onScanProgressChange(p);
+      onToast('Đã dừng hẳn tiến trình quét proxy', 'warning');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Lỗi dừng quét', 'danger');
+    }
   };
 
   const progressPct =
@@ -394,7 +404,7 @@ export const HarvesterView: React.FC<HarvesterViewProps> = ({
 
       {/* Live Telemetry & Stream */}
       <div className="panel-card">
-        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}>
+        <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between', gap: 10, flexWrap: 'wrap' }}>
           <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
             <span
               className={`dot ${
@@ -419,9 +429,23 @@ export const HarvesterView: React.FC<HarvesterViewProps> = ({
                     : 'Sẵn sàng thu thập và kiểm thử tự động'}
             </strong>
           </div>
-          <span className="mono" style={{ fontWeight: 600 }}>
-            {progressPct}%
-          </span>
+          <div style={{ display: 'flex', alignItems: 'center', gap: 8 }}>
+            {scanProgress.running && (
+              <>
+                <button type="button" className="btn btn-sm" onClick={() => void handlePauseResume()}>
+                  {scanProgress.paused ? <Play size={12} /> : <Pause size={12} />}
+                  <span>{scanProgress.paused ? 'Tiếp tục' : 'Tạm dừng'}</span>
+                </button>
+                <button type="button" className="btn btn-sm btn-danger" onClick={() => void handleStop()}>
+                  <Square size={12} />
+                  <span>Dừng hẳn</span>
+                </button>
+              </>
+            )}
+            <span className="mono" style={{ fontWeight: 600 }}>
+              {progressPct}%
+            </span>
+          </div>
         </div>
 
         <div className="progress-track">

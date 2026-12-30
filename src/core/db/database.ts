@@ -683,21 +683,23 @@ export class ProxyDatabase {
     const total = Number(totalRow?.cnt ?? 0);
 
     const dir = filter.sortDir === 'desc' ? 'DESC' : 'ASC';
-    let orderClause = `ORDER BY quality_score DESC, CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ASC`;
+    let orderClause = `ORDER BY quality_score DESC, supports_https DESC, CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ASC`;
     if (filter.sortBy === 'latency') {
-      orderClause = `ORDER BY CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ${dir}, quality_score DESC`;
+      orderClause = `ORDER BY CASE WHEN latency_ms IS NULL THEN 1 ELSE 0 END ASC, latency_ms ${dir}, quality_score DESC`;
     } else if (filter.sortBy === 'quality') {
-      orderClause = `ORDER BY quality_score ${dir}, CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ASC`;
+      orderClause = `ORDER BY quality_score ${dir}, supports_https DESC, CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ASC`;
     } else if (filter.sortBy === 'speed') {
-      orderClause = `ORDER BY COALESCE(speed_kbps, -1) ${dir}, quality_score DESC`;
+      orderClause = `ORDER BY CASE WHEN speed_kbps IS NULL THEN 1 ELSE 0 END ASC, speed_kbps ${dir}, CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ASC`;
     } else if (filter.sortBy === 'lastChecked') {
       orderClause = `ORDER BY COALESCE(last_checked_at, '') ${dir}`;
     } else if (filter.sortBy === 'uptime') {
       orderClause = `ORDER BY CASE WHEN check_count = 0 THEN 0 ELSE (CAST(success_count AS REAL) / check_count) END ${dir}`;
     } else if (filter.sortBy === 'country') {
-      orderClause = `ORDER BY country_name ${dir}, latency_ms ASC`;
+      orderClause = `ORDER BY country_name ${dir}, quality_score DESC, CASE WHEN latency_ms IS NULL THEN 999999 ELSE latency_ms END ASC`;
     } else if (filter.sortBy === 'firstSeen') {
       orderClause = `ORDER BY first_seen_at ${dir}`;
+    } else if (filter.sortBy === 'host') {
+      orderClause = `ORDER BY host ${dir}, port ${dir}`;
     }
 
     const limit = Math.min(Math.max(filter.limit ?? 500, 1), 2000);
@@ -714,6 +716,21 @@ export class ProxyDatabase {
     };
   }
 
+  markProxyFailed(id: string): ProxyRecord | null {
+    const existing = this.getProxyById(id);
+    if (!existing) return null;
+    const nextFailures = existing.consecutiveFailures + 1;
+    const nextStatus = nextFailures >= 2 ? 'dead' : existing.status;
+    return this.upsertProxy({
+      protocol: existing.protocol,
+      host: existing.host,
+      port: existing.port,
+      status: nextStatus,
+      latencyMs: nextStatus === 'dead' ? null : existing.latencyMs,
+      incrementCheck: true,
+    });
+  }
+
   getStaleCandidates(thresholdMinutes: number, scope: 'stale' | 'favorites' | 'all'): ProxyRecord[] {
     if (scope === 'favorites') {
       return this.listProxies({ favoritesOnly: true, limit: 2000, sortBy: 'lastChecked', sortDir: 'asc' }).items;
@@ -722,6 +739,7 @@ export class ProxyDatabase {
       return this.listProxies({ limit: 2000, sortBy: 'lastChecked', sortDir: 'asc' }).items;
     }
     return this.listProxies({
+      status: 'alive',
       staleMinMinutes: thresholdMinutes,
       limit: 2000,
       sortBy: 'lastChecked',

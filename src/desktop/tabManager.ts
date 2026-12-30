@@ -9,14 +9,36 @@ import {
   BrowserTabState,
   BrowserWorkspaceTab,
   ProxyRecord,
+  RegionCode,
   USER_AGENT_PRESETS,
 } from '../shared/types';
+
+const PROXY_FAILOVER_ERROR_CODES = new Set([
+  -100, // ERR_CONNECTION_CLOSED
+  -101, // ERR_CONNECTION_RESET
+  -102, // ERR_CONNECTION_REFUSED
+  -103, // ERR_CONNECTION_ABORTED
+  -104, // ERR_CONNECTION_FAILED
+  -107, // ERR_SSL_PROTOCOL_ERROR
+  -111, // ERR_TUNNEL_CONNECTION_FAILED
+  -118, // ERR_CONNECTION_TIMED_OUT
+  -120, // ERR_SOCKS_CONNECTION_FAILED
+  -121, // ERR_SOCKS_CONNECTION_HOST_UNREACHABLE
+  -130, // ERR_PROXY_CONNECTION_FAILED
+  -131, // ERR_MANDATORY_PROXY_CONFIGURATION_FAILED
+  -200, // ERR_CERT_COMMON_NAME_INVALID
+  -201, // ERR_CERT_DATE_INVALID
+  -202, // ERR_CERT_AUTHORITY_INVALID
+]);
 
 interface ManagedTab {
   state: BrowserTabState;
   view: WebContentsView;
   rotateTimer: NodeJS.Timeout | null;
   acceptLanguageHeader: string | null;
+  failedProxyIds: Set<string>;
+  autoFailoverRetries: number;
+  failoverInProgress: boolean;
 }
 
 export interface ViewportRect {
@@ -36,6 +58,12 @@ export interface SplitViewportBounds {
   secondaryTabId: string | null;
   left: ViewportRect;
   right: ViewportRect | null;
+}
+
+export interface TabFailoverOptions {
+  region?: RegionCode | 'ALL';
+  countryCode?: string;
+  sameRegionOnly?: boolean;
 }
 
 export class DesktopTabManager {
@@ -175,6 +203,7 @@ export class DesktopTabManager {
     proxyId?: string | null;
     incognito?: boolean;
     geoSync?: boolean;
+    autoFailover?: boolean;
     webrtcBlock?: boolean;
     userAgent?: string;
     autoRotateMinutes?: number;
@@ -184,6 +213,7 @@ export class DesktopTabManager {
     const id = `tab-${num}-${Date.now().toString(36)}`;
     const incognito = Boolean(options.incognito);
     const geoSync = options.geoSync ?? true;
+    const autoFailover = options.autoFailover ?? true;
     // Omitting "persist:" creates an in-memory ephemeral Chromium partition (Incognito)
     const partition = incognito ? `pcgx-incognito-${num}` : `persist:pcgx-tab-${num}`;
     const url = options.url?.trim() || 'https://whoer.net';
@@ -208,6 +238,7 @@ export class DesktopTabManager {
       partition,
       incognito,
       geoSync,
+      autoFailover,
       syncedTimezone: null,
       syncedLocale: null,
       title: 'Đang tải...',
@@ -230,6 +261,9 @@ export class DesktopTabManager {
       view,
       rotateTimer: null,
       acceptLanguageHeader: null,
+      failedProxyIds: new Set<string>(),
+      autoFailoverRetries: 0,
+      failoverInProgress: false,
     };
     this.tabs.set(id, entry);
     this.tabOrder.push(id);
@@ -284,8 +318,11 @@ export class DesktopTabManager {
     });
 
     wc.on('did-navigate', (_ev, nextUrl) => {
-      entry.state.url = nextUrl;
-      entry.state.lastError = null;
+      if (nextUrl && !nextUrl.startsWith('chrome-error://')) {
+        entry.state.url = nextUrl;
+        entry.state.lastError = null;
+        entry.autoFailoverRetries = 0;
+      }
       syncNavState();
     });
 
@@ -297,6 +334,24 @@ export class DesktopTabManager {
     wc.on('did-fail-load', (_ev, errorCode, errorDescription, _validatedUrl, isMainFrame) => {
       if (!isMainFrame || errorCode === -3) return; // ignore ERR_ABORTED
       entry.state.isLoading = false;
+
+      if (entry.state.proxyId && PROXY_FAILOVER_ERROR_CODES.has(errorCode)) {
+        entry.failedProxyIds.add(entry.state.proxyId);
+        this.engine.markProxyBrowserError(entry.state.proxyId);
+
+        if (
+          entry.state.autoFailover !== false &&
+          entry.autoFailoverRetries < 2 &&
+          !entry.failoverInProgress
+        ) {
+          entry.autoFailoverRetries += 1;
+          entry.state.lastError = `${errorDescription} (${errorCode}) — đang tự đổi sang proxy sống tốc độ cao...`;
+          this.emitState();
+          void this.failover(entry.state.id);
+          return;
+        }
+      }
+
       entry.state.lastError = `${errorDescription} (${errorCode})`;
       this.emitState();
     });
@@ -371,6 +426,7 @@ export class DesktopTabManager {
     if (!entry) return;
     entry.state.url = url;
     entry.state.lastError = null;
+    entry.autoFailoverRetries = 0;
     this.emitState();
     await entry.view.webContents.loadURL(url).catch(() => {});
   }
@@ -393,7 +449,13 @@ export class DesktopTabManager {
     const entry = this.tabs.get(tabId);
     if (entry) {
       entry.state.lastError = null;
-      entry.view.webContents.reload();
+      entry.autoFailoverRetries = 0;
+      const targetUrl = entry.state.url;
+      if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+        void entry.view.webContents.loadURL(targetUrl).catch(() => {});
+      } else {
+        entry.view.webContents.reload();
+      }
       this.emitState();
     }
   }
@@ -403,7 +465,12 @@ export class DesktopTabManager {
     if (!entry) return null;
     await this.applyProxyToTab(entry, proxyId);
     this.emitState();
-    entry.view.webContents.reload();
+    const targetUrl = entry.state.url;
+    if (targetUrl && /^https?:\/\//i.test(targetUrl)) {
+      void entry.view.webContents.loadURL(targetUrl).catch(() => {});
+    } else {
+      entry.view.webContents.reload();
+    }
     return { ...entry.state };
   }
 
@@ -411,6 +478,7 @@ export class DesktopTabManager {
     tabId: string,
     opts: {
       geoSync?: boolean;
+      autoFailover?: boolean;
       webrtcBlock?: boolean;
       userAgent?: string;
       autoRotateMinutes?: number;
@@ -424,6 +492,9 @@ export class DesktopTabManager {
       entry.state.geoSync = opts.geoSync;
       const proxy = entry.state.proxyId ? this.engine.db.getProxyById(entry.state.proxyId) : null;
       await this.applyGeoSync(entry, proxy);
+    }
+    if (opts.autoFailover !== undefined) {
+      entry.state.autoFailover = opts.autoFailover;
     }
     if (opts.webrtcBlock !== undefined) {
       entry.state.webrtcBlock = opts.webrtcBlock;
@@ -552,9 +623,10 @@ export class DesktopTabManager {
       proxy,
       'https://api.ipify.org?format=json',
       6500,
+      { strictTls: true },
     );
     if (!res.ok) {
-      return { ip: null, country: null, error: res.error || 'Proxy không phản hồi' };
+      return { ip: null, country: null, error: res.error || 'Proxy không phản hồi HTTPS' };
     }
 
     let ip: string | null = null;
@@ -573,18 +645,51 @@ export class DesktopTabManager {
     return { ip: entry.state.verifiedIp, country };
   }
 
-  async failover(tabId: string): Promise<BrowserTabState | null> {
+  async failover(tabId: string, opts?: TabFailoverOptions): Promise<BrowserTabState | null> {
     const entry = this.tabs.get(tabId);
-    if (!entry) return null;
-    const current = entry.state.proxyId ? this.engine.db.getProxyById(entry.state.proxyId) : null;
-    const alt = this.engine.pickBestAlternativeProxy({
-      excludeProxyId: entry.state.proxyId,
-      countryCode: current?.countryCode,
-      region: current?.region,
-      sameRegionOnly: false,
-    });
-    if (!alt) return null;
-    return this.setProxy(tabId, alt.id);
+    if (!entry || entry.failoverInProgress) return null;
+
+    entry.failoverInProgress = true;
+    try {
+      const current = entry.state.proxyId ? this.engine.db.getProxyById(entry.state.proxyId) : null;
+      if (entry.state.proxyId) {
+        entry.failedProxyIds.add(entry.state.proxyId);
+      }
+
+      const preferredCountry =
+        opts?.countryCode && opts.countryCode !== 'ALL'
+          ? opts.countryCode
+          : !opts?.region || opts.region === 'ALL'
+            ? current?.countryCode
+            : undefined;
+      const preferredRegion =
+        opts?.region && opts.region !== 'ALL'
+          ? opts.region
+          : !opts?.countryCode
+            ? current?.region
+            : undefined;
+
+      const alt = await this.engine.pickLiveVerifiedProxy({
+        excludeProxyIds: Array.from(entry.failedProxyIds),
+        countryCode: preferredCountry,
+        region: preferredRegion,
+        sameRegionOnly: Boolean(opts?.sameRegionOnly),
+        requireHttps: true,
+      });
+
+      if (!alt) {
+        // Reset failed list once if user exhausted all tried proxies
+        if (entry.failedProxyIds.size > 1) {
+          const onlyCurrent = entry.state.proxyId ? [entry.state.proxyId] : [];
+          entry.failedProxyIds = new Set(onlyCurrent);
+        }
+        return null;
+      }
+
+      return await this.setProxy(tabId, alt.id);
+    } finally {
+      entry.failoverInProgress = false;
+    }
   }
 
   async loadWorkspace(workspaceTabs: BrowserWorkspaceTab[]): Promise<void> {
@@ -599,6 +704,7 @@ export class DesktopTabManager {
         proxyId: item.proxyId,
         incognito: item.incognito,
         geoSync: item.geoSync ?? true,
+        autoFailover: item.autoFailover ?? true,
         webrtcBlock: item.webrtcBlock,
         userAgent: item.userAgent,
         autoRotateMinutes: item.autoRotateMinutes,
@@ -666,7 +772,6 @@ export class DesktopTabManager {
 
     const desiredSet = new Set(desired.map((d) => d.view));
 
-    // Detach any currently attached views no longer needed
     for (const view of Array.from(this.attachedViews)) {
       if (!desiredSet.has(view)) {
         try {
@@ -676,7 +781,6 @@ export class DesktopTabManager {
       }
     }
 
-    // Attach and position all desired views
     for (const { view, rect } of desired) {
       if (!this.attachedViews.has(view)) {
         this.window.contentView.addChildView(view);

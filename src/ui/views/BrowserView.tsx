@@ -25,12 +25,14 @@ import {
   BrowserTabState,
   BrowserWorkspace,
   ProxyRecord,
+  RegionCode,
   USER_AGENT_PRESETS,
 } from '../../shared/types';
 import { getGeoFingerprint } from '../../shared/geoFingerprint';
-import { REGION_LABELS, countryCodeToFlag } from '../../shared/regions';
+import { REGIONS, REGION_LABELS } from '../../shared/regions';
 import { CookieManagerModal } from '../components/CookieManagerModal';
 import { api, isDesktopMode } from '../lib/api';
+import { formatSpeed } from '../lib/format';
 
 export interface BrowserCommandSignal {
   action: 'split' | 'new-incognito' | 'new-tab';
@@ -49,6 +51,19 @@ interface BrowserViewProps {
   onTabsCountChange: (count: number) => void;
   onTabProxyIdsChange?: (proxyIds: string[]) => void;
   onToast: (msg: string, tone?: 'info' | 'success' | 'warning' | 'danger') => void;
+}
+
+function rankBrowserProxy(p: ProxyRecord): number {
+  let score = (p.qualityScore ?? 0) * 10;
+  if (p.status === 'alive') score += 500;
+  else if (p.status === 'unchecked') score += 100;
+  if (p.supportsHttps) score += 320;
+  if (p.protocol === 'socks5' || p.protocol === 'https') score += 45;
+  if (p.anonymity === 'elite') score += 25;
+  if (p.speedKbps && p.speedKbps > 0) score += Math.min(200, Math.round(p.speedKbps / 20));
+  if (p.latencyMs != null) score += Math.max(0, 180 - Math.round(p.latencyMs / 8));
+  if (p.countryCode === 'XX') score -= 120;
+  return score;
 }
 
 export const BrowserView: React.FC<BrowserViewProps> = ({
@@ -80,6 +95,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
             partition: 'persist:pcgx-tab-1',
             incognito: false,
             geoSync: true,
+            autoFailover: true,
             syncedTimezone: null,
             syncedLocale: null,
             title: 'Phiên Tab #1',
@@ -106,9 +122,16 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
   const [showWorkspaceMenu, setShowWorkspaceMenu] = useState(false);
   const [showCookieModal, setShowCookieModal] = useState(false);
   const [checkingIp, setCheckingIp] = useState(false);
+  const [failoverLoading, setFailoverLoading] = useState(false);
   const [launchingWebId, setLaunchingWebId] = useState<string | null>(null);
   const [pinnedProxies, setPinnedProxies] = useState<Record<string, ProxyRecord>>({});
   const webTabSeqRef = useRef(2);
+
+  // Region / Country / High-Quality HTTPS Proxy filters for the Browser Tab Selector
+  const [filterRegion, setFilterRegion] = useState<RegionCode | 'ALL'>('ALL');
+  const [filterCountry, setFilterCountry] = useState<string>('ALL');
+  const [onlyQualityHttps, setOnlyQualityHttps] = useState<boolean>(true);
+  const webFailedIdsRef = useRef<Record<string, string[]>>({});
 
   const mergedProxies = useMemo(() => {
     const map = new Map<string, ProxyRecord>();
@@ -116,10 +139,53 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
     for (const p of Object.values(pinnedProxies)) {
       if (!map.has(p.id)) map.set(p.id, p);
     }
-    return Array.from(map.values());
+    return Array.from(map.values()).sort((a, b) => rankBrowserProxy(b) - rankBrowserProxy(a));
   }, [aliveProxies, pinnedProxies]);
 
   const activeTab = tabs.find((t) => t.id === activeTabId) ?? tabs[0] ?? null;
+
+  // Region counts for the Region Filter dropdown
+  const regionCounts = useMemo(() => {
+    const counts: Record<string, number> = {};
+    for (const p of mergedProxies) {
+      if (p.status === 'dead') continue;
+      counts[p.region] = (counts[p.region] ?? 0) + 1;
+    }
+    return counts;
+  }, [mergedProxies]);
+
+  // Available countries inside the currently selected region
+  const availableCountries = useMemo(() => {
+    const map = new Map<string, { code: string; name: string; count: number }>();
+    for (const p of mergedProxies) {
+      if (p.status === 'dead') continue;
+      if (filterRegion !== 'ALL' && p.region !== filterRegion) continue;
+      const cur = map.get(p.countryCode);
+      if (cur) cur.count += 1;
+      else map.set(p.countryCode, { code: p.countryCode, name: p.countryName, count: 1 });
+    }
+    return Array.from(map.values()).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name));
+  }, [mergedProxies, filterRegion]);
+
+  // Filtered + Quality/Speed/HTTPS prioritized proxies for the Browser selector
+  const selectorProxies = useMemo(() => {
+    let list = mergedProxies.filter((p) => p.status !== 'dead' || p.id === activeTab?.proxyId);
+    if (filterRegion !== 'ALL') {
+      list = list.filter((p) => p.region === filterRegion || p.id === activeTab?.proxyId);
+    }
+    if (filterCountry !== 'ALL') {
+      list = list.filter((p) => p.countryCode === filterCountry || p.id === activeTab?.proxyId);
+    }
+    if (onlyQualityHttps) {
+      const strong = list.filter(
+        (p) => (p.supportsHttps && p.status === 'alive') || p.id === activeTab?.proxyId,
+      );
+      if (strong.length > 0) {
+        list = strong;
+      }
+    }
+    return list;
+  }, [mergedProxies, filterRegion, filterCountry, onlyQualityHttps, activeTab?.proxyId]);
 
   const secondaryTab = useMemo(() => {
     if (!splitMode || !activeTab) return null;
@@ -173,6 +239,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
           url: defaultHomeUrl,
           proxyId: null,
           geoSync: true,
+          autoFailover: true,
           webrtcBlock: true,
           userAgent: USER_AGENT_PRESETS[0].value,
         });
@@ -285,10 +352,12 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
   const handleNewTab = useCallback(
     async (incognito = false, keepActive = false): Promise<string | null> => {
       const usedIds = new Set(tabs.map((t) => t.proxyId).filter(Boolean));
-      const unused = mergedProxies.find((p) => !usedIds.has(p.id));
+      const pool = selectorProxies.length > 0 ? selectorProxies : mergedProxies;
+      const unused = pool.find((p) => p.status === 'alive' && !usedIds.has(p.id));
       const pick =
         unused ??
-        (mergedProxies.length > 0 ? mergedProxies[tabs.length % mergedProxies.length] : null);
+        pool.find((p) => p.status === 'alive') ??
+        (pool.length > 0 ? pool[tabs.length % pool.length] : null);
 
       let createdId: string | null = null;
       if (desktop && window.pcgxDesktop) {
@@ -297,6 +366,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
           proxyId: pick?.id ?? null,
           incognito,
           geoSync: true,
+          autoFailover: true,
           webrtcBlock: true,
           userAgent: USER_AGENT_PRESETS[0].value,
         });
@@ -317,6 +387,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
             partition,
             incognito,
             geoSync: true,
+            autoFailover: true,
             syncedTimezone: fp?.timezone ?? null,
             syncedLocale: fp?.locale ?? null,
             title: incognito
@@ -347,7 +418,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
       }
       return createdId;
     },
-    [tabs, mergedProxies, desktop, defaultHomeUrl, activeTab, onToast],
+    [tabs, selectorProxies, mergedProxies, desktop, defaultHomeUrl, activeTab, onToast],
   );
 
   const handleToggleSplitMode = useCallback(async () => {
@@ -415,12 +486,13 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
           url: defaultHomeUrl,
           proxyId: p.id,
           geoSync: true,
+          autoFailover: true,
           webrtcBlock: true,
           userAgent: USER_AGENT_PRESETS[0].value,
         })
         .then(() => {
           onToast(
-            `Đã mở Tab mới gán riêng ${p.protocol.toUpperCase()}://${p.host}:${p.port} (${countryCodeToFlag(p.countryCode)} ${p.countryName})`,
+            `Đã mở Tab mới gán riêng ${p.protocol.toUpperCase()}://${p.host}:${p.port} (${p.countryName})`,
             'success',
           );
         });
@@ -431,6 +503,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
         id,
         partition: `persist:pcgx-${id}`,
         geoSync: true,
+        autoFailover: true,
         syncedTimezone: fp.timezone,
         syncedLocale: fp.locale,
         title: `${p.countryName} — ${p.host}`,
@@ -471,6 +544,8 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
               countryCode: currentProxy?.countryCode,
               region: currentProxy?.region,
               sameRegionOnly: tab.rotateSameRegion,
+              requireHttps: true,
+              verifyLive: true,
             });
             const fp = getGeoFingerprint(res.proxy.countryCode);
             setTabs((prev) =>
@@ -581,7 +656,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
     }
     onToast(
       p
-        ? `Đổi Proxy nóng thành công: ${p.protocol.toUpperCase()}://${p.host}:${p.port} (${countryCodeToFlag(p.countryCode)} ${p.countryName})`
+        ? `Đổi Proxy thành công: ${p.protocol.toUpperCase()}://${p.host}:${p.port} (${p.countryName})`
         : 'Tab đã chuyển về Kết nối Trực tiếp (Không Proxy)',
       'success',
     );
@@ -589,6 +664,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
 
   const handleUpdateTabOptions = async (patch: {
     geoSync?: boolean;
+    autoFailover?: boolean;
     webrtcBlock?: boolean;
     userAgent?: string;
     autoRotateMinutes?: number;
@@ -637,7 +713,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
                 ? {
                     ...t,
                     verifiedIp: res.proxy.host,
-                    verifiedCountry: `${countryCodeToFlag(res.proxy.countryCode)} ${res.proxy.countryName}`,
+                    verifiedCountry: `${res.proxy.countryCode} ${res.proxy.countryName}`,
                     lastError: null,
                   }
                 : t,
@@ -667,26 +743,52 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
   };
 
   const handleFailover = async () => {
-    if (!activeTab) return;
-    if (desktop && window.pcgxDesktop) {
-      const updated = await window.pcgxDesktop.tabs.failover(activeTab.id);
-      if (updated) {
-        onToast('Đã đổi nhanh sang proxy sống tốt nhất cùng khu vực!', 'success');
+    if (!activeTab || failoverLoading) return;
+    setFailoverLoading(true);
+    try {
+      const failoverOpts = {
+        region: filterRegion !== 'ALL' ? filterRegion : undefined,
+        countryCode: filterCountry !== 'ALL' ? filterCountry : undefined,
+        sameRegionOnly: filterRegion !== 'ALL' || filterCountry !== 'ALL',
+      };
+
+      if (desktop && window.pcgxDesktop) {
+        const updated = await window.pcgxDesktop.tabs.failover(activeTab.id, failoverOpts);
+        if (updated?.proxyId) {
+          const picked = proxyById(updated.proxyId);
+          onToast(
+            picked
+              ? `Đã kiểm thử sống & chuyển sang ${picked.protocol.toUpperCase()}://${picked.host}:${picked.port} (${picked.countryName})`
+              : 'Đã chuyển sang proxy HTTPS sống chất lượng cao!',
+            'success',
+          );
+        } else {
+          onToast('Không tìm thấy proxy HTTPS sống khác trong khu vực đang lọc.', 'warning');
+        }
       } else {
-        onToast('Không tìm thấy proxy sống thay thế trong Kho', 'warning');
+        const curr = proxyById(activeTab.proxyId);
+        const failedList = webFailedIdsRef.current[activeTab.id] ?? [];
+        if (activeTab.proxyId && !failedList.includes(activeTab.proxyId)) {
+          failedList.push(activeTab.proxyId);
+          webFailedIdsRef.current[activeTab.id] = failedList;
+        }
+        try {
+          const res = await api.pickFailoverProxy({
+            excludeProxyIds: failedList,
+            countryCode: failoverOpts.countryCode ?? curr?.countryCode,
+            region: failoverOpts.region ?? curr?.region,
+            sameRegionOnly: failoverOpts.sameRegionOnly,
+            requireHttps: true,
+            verifyLive: true,
+          });
+          setPinnedProxies((prev) => ({ ...prev, [res.proxy.id]: res.proxy }));
+          await handleSwitchProxyForTab(activeTab.id, res.proxy.id);
+        } catch {
+          onToast('Không tìm thấy proxy HTTPS sống thay thế trong khu vực đang chọn.', 'warning');
+        }
       }
-    } else {
-      const curr = proxyById(activeTab.proxyId);
-      try {
-        const res = await api.pickFailoverProxy({
-          excludeProxyId: activeTab.proxyId,
-          countryCode: curr?.countryCode,
-          region: curr?.region,
-        });
-        await handleSwitchProxyForTab(activeTab.id, res.proxy.id);
-      } catch {
-        onToast('Không tìm thấy proxy sống thay thế trong Kho', 'warning');
-      }
+    } finally {
+      setFailoverLoading(false);
     }
   };
 
@@ -756,6 +858,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
         proxyId: t.proxyId,
         incognito: Boolean(t.incognito),
         geoSync: t.geoSync !== false,
+        autoFailover: t.autoFailover !== false,
         webrtcBlock: t.webrtcBlock,
         userAgent: t.userAgent,
         autoRotateMinutes: t.autoRotateMinutes,
@@ -776,6 +879,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
         partition: t.incognito ? `pcgx-incognito-ws-${idx + 1}` : `persist:pcgx-ws-${idx + 1}`,
         incognito: Boolean(t.incognito),
         geoSync: t.geoSync !== false,
+        autoFailover: t.autoFailover !== false,
         syncedTimezone: null,
         syncedLocale: null,
         title: `${ws.name} #${idx + 1}`,
@@ -840,20 +944,21 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
             <div className="stat-tile-label">Proxy &amp; Khu vực cô lập</div>
             {tabProxy ? (
               <div style={{ marginTop: 5 }}>
-                <div className="mono" style={{ fontWeight: 600, fontSize: 13.5 }}>
-                  {countryCodeToFlag(tabProxy.countryCode)} {tabProxy.host}:{tabProxy.port}
-                  <span className={`grade-badge grade-${tabProxy.qualityGrade}`} style={{ marginLeft: 6 }}>
+                <div className="mono" style={{ fontWeight: 600, fontSize: 13.5, display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
+                  <span className="iso-code-pill">{tabProxy.countryCode}</span>
+                  <span>{tabProxy.host}:{tabProxy.port}</span>
+                  <span className={`grade-badge grade-${tabProxy.qualityGrade}`}>
                     {tabProxy.qualityGrade} {tabProxy.qualityScore}
                   </span>
                 </div>
-                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 2 }}>
+                <div style={{ fontSize: 11.5, color: 'var(--text-secondary)', marginTop: 3 }}>
                   {tabProxy.countryName}
                   {tabProxy.city ? ` — ${tabProxy.city}` : ''} • {REGION_LABELS[tabProxy.region]}
                 </div>
               </div>
             ) : (
               <div style={{ marginTop: 5, fontSize: 12, color: 'var(--text-muted)' }}>
-                Chọn proxy sống ở thanh trên để định tuyến riêng cho Tab này.
+                Chọn khu vực và proxy chất lượng ở thanh phía trên để định tuyến riêng cho Tab này.
               </div>
             )}
           </div>
@@ -893,7 +998,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
             <strong style={{ color: 'var(--text-primary)' }}>
               Chế độ Web Mode (Trình duyệt tách hồ sơ):
             </strong>{' '}
-            Trên bản <strong>Windows Desktop (.exe)</strong>, từng Tab (kể cả chế độ <strong>Split-View 2 màn hình</strong>) hiển thị trực tiếp Chromium gốc với CDP Timezone/Locale Sync và Cookie Manager. Trên bản Web, bấm nút dưới để mở Chrome/Edge cô lập với cờ <code>--proxy-server</code> hoặc tải <code>.pac</code>.
+            Trên bản <strong>Windows Desktop (.exe)</strong>, từng Tab (kể cả chế độ <strong>Split-View 2 màn hình</strong>) hiển thị trực tiếp Chromium gốc với CDP Timezone/Locale Sync, Tự động đổi proxy khi lỗi và Cookie Manager. Trên bản Web, bấm nút dưới để mở Chrome/Edge cô lập với cờ <code>--proxy-server</code> hoặc tải <code>.pac</code>.
           </div>
         )}
 
@@ -944,8 +1049,8 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
           const isCurrent = t.id === activeTab?.id;
           const isSecondary = splitMode && t.id === secondaryTab?.id;
           const chipLabel = p
-            ? `${countryCodeToFlag(p.countryCode)} ${p.countryCode}${p.latencyMs != null ? ` ${p.latencyMs}ms` : ''}${t.verifiedIp ? ' ✓' : ''}`
-            : `🌐 Direct${t.verifiedIp ? ' ✓' : ''}`;
+            ? `${p.countryCode}${p.latencyMs != null ? ` ${p.latencyMs}ms` : ''}${t.verifiedIp ? ' ✓' : ''}`
+            : `Direct${t.verifiedIp ? ' ✓' : ''}`;
           return (
             <div
               key={t.id}
@@ -954,7 +1059,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
               onClick={() => void handleSelectTab(t.id)}
               title={
                 [
-                  p ? `${p.protocol.toUpperCase()}://${p.host}:${p.port}` : 'Kết nối trực tiếp',
+                  p ? `${p.protocol.toUpperCase()}://${p.host}:${p.port} (${p.countryName})` : 'Kết nối trực tiếp',
                   t.incognito ? 'Chế độ Ẩn danh (RAM-only)' : `Session: ${t.partition}`,
                   isSecondary ? 'Đang hiển thị ở khung Split bên phải' : null,
                 ]
@@ -1039,7 +1144,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
         </div>
       </div>
 
-      {/* Navigation + Hot-Swap Proxy Bar */}
+      {/* Navigation + URL Bar */}
       <div className="browser-nav-bar">
         <div style={{ display: 'flex', gap: 4 }}>
           <button
@@ -1082,24 +1187,6 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
           />
         </form>
 
-        <select
-          id="browser-proxy-selector"
-          className="select mono"
-          style={{ maxWidth: 250 }}
-          value={activeTab?.proxyId ?? 'DIRECT'}
-          onChange={(e) => activeTab && void handleSwitchProxyForTab(activeTab.id, e.target.value)}
-          title="Chọn hoặc đổi nóng Proxy riêng cho Tab hiện tại"
-        >
-          <option value="DIRECT">🌐 Direct IP (Không Proxy)</option>
-          {mergedProxies.map((p) => (
-            <option key={p.id} value={p.id}>
-              {countryCodeToFlag(p.countryCode)} {p.countryCode} [{p.qualityGrade}] | {p.protocol.toUpperCase()}{' '}
-              {p.host}:{p.port}
-              {p.latencyMs != null ? ` (${p.latencyMs}ms)` : ''}
-            </option>
-          ))}
-        </select>
-
         <button
           type="button"
           className="btn btn-sm"
@@ -1111,14 +1198,94 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
         </button>
 
         <button
+          id="btn-browser-failover"
           type="button"
-          className="btn btn-sm"
+          className="btn btn-sm btn-primary"
           onClick={() => void handleFailover()}
-          title="Đổi nhanh sang proxy sống khác cùng quốc gia/khu vực"
+          disabled={failoverLoading}
+          title="Kiểm thử sống song song và đổi nhanh sang Proxy HTTPS chất lượng cao nhất trong khu vực đang lọc"
         >
-          <RotateCw size={13} />
-          <span>Đổi Proxy</span>
+          <RotateCw size={13} className={failoverLoading ? 'pulse-live' : ''} />
+          <span>{failoverLoading ? 'Đang tìm proxy sống...' : 'Đổi Proxy nhanh'}</span>
         </button>
+      </div>
+
+      {/* Dedicated Region / Country + High-Quality SSL Proxy Picker Strip */}
+      <div className="browser-proxy-filter-bar">
+        <select
+          id="browser-region-filter"
+          className="select"
+          style={{ padding: '4px 8px', fontSize: 12, maxWidth: 185 }}
+          value={filterRegion}
+          onChange={(e) => {
+            setFilterRegion(e.target.value as RegionCode | 'ALL');
+            setFilterCountry('ALL');
+          }}
+          title="Lọc danh sách Proxy của trình duyệt theo Khu vực"
+        >
+          <option value="ALL">
+            Khu vực: Tất cả ({mergedProxies.filter((p) => p.status !== 'dead').length})
+          </option>
+          {REGIONS.map((r) => {
+            const cnt = regionCounts[r.code] ?? 0;
+            if (cnt === 0 && r.code === 'OTHER') return null;
+            return (
+              <option key={r.code} value={r.code}>
+                {r.label} ({cnt})
+              </option>
+            );
+          })}
+        </select>
+
+        <select
+          id="browser-country-filter"
+          className="select"
+          style={{ padding: '4px 8px', fontSize: 12, maxWidth: 175 }}
+          value={filterCountry}
+          onChange={(e) => setFilterCountry(e.target.value)}
+          title="Lọc danh sách Proxy theo Quốc gia"
+        >
+          <option value="ALL">Quốc gia: Tất cả ({availableCountries.length})</option>
+          {availableCountries.map((c) => (
+            <option key={c.code} value={c.code}>
+              [{c.code}] {c.name} ({c.count})
+            </option>
+          ))}
+        </select>
+
+        <select
+          id="browser-proxy-selector"
+          className="select mono"
+          style={{ flex: 1, minWidth: 260, padding: '4px 8px', fontSize: 12 }}
+          value={activeTab?.proxyId ?? 'DIRECT'}
+          onChange={(e) => activeTab && void handleSwitchProxyForTab(activeTab.id, e.target.value)}
+          title="Chọn hoặc đổi nóng Proxy riêng cho Tab hiện tại (ưu tiên Sống + SSL + Hạng S/A + Tốc độ cao)"
+        >
+          <option value="DIRECT">Direct IP (Không dùng Proxy)</option>
+          {selectorProxies.map((p) => (
+            <option key={p.id} value={p.id}>
+              [{p.countryCode}] {p.countryName} • [{p.qualityGrade} {p.qualityScore}] • {p.protocol.toUpperCase()}{' '}
+              {p.host}:{p.port}
+              {p.latencyMs != null ? ` • ${p.latencyMs}ms` : ''}
+              {p.speedKbps ? ` • ${formatSpeed(p.speedKbps)}` : ''}
+              {p.supportsHttps ? ' • SSL' : ''}
+            </option>
+          ))}
+        </select>
+
+        <label
+          className="checkbox-label"
+          style={{ fontSize: 11.5, whiteSpace: 'nowrap' }}
+          title="Chỉ hiển thị proxy sống hỗ trợ SSL/HTTPS và xếp hạng cao lên đầu"
+        >
+          <input
+            id="browser-ssl-only"
+            type="checkbox"
+            checked={onlyQualityHttps}
+            onChange={(e) => setOnlyQualityHttps(e.target.checked)}
+          />
+          <span>Ưu tiên SSL &amp; Nhanh ({selectorProxies.length})</span>
+        </label>
       </div>
 
       {/* Quick Bookmarks Bar */}
@@ -1152,7 +1319,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
         </button>
       </div>
 
-      {/* Isolation, Geo-Fingerprint Sync, WebRTC Guard, UA, Auto-Rotate & Cookie Manager Strip */}
+      {/* Isolation, Geo-Fingerprint Sync, Auto-Failover, WebRTC Guard, UA, Auto-Rotate & Cookie Manager Strip */}
       {activeTab && (
         <div className="browser-isolation-bar" style={{ fontSize: 11.5, gap: 8 }}>
           <div style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', gap: 10 }}>
@@ -1161,7 +1328,24 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
               <strong className="mono">{activeTab.partition}</strong>
             </span>
 
-            <label className="checkbox-label" style={{ fontSize: 11.5 }} title="Đồng bộ Timezone, Locale và Accept-Language theo quốc gia của Proxy">
+            <label
+              className="checkbox-label"
+              style={{ fontSize: 11.5 }}
+              title="Tự động kiểm thử và chuyển sang proxy HTTPS sống tốt hơn nếu tab gặp ERR_CONNECTION_CLOSED"
+            >
+              <input
+                type="checkbox"
+                checked={activeTab.autoFailover !== false}
+                onChange={(e) => void handleUpdateTabOptions({ autoFailover: e.target.checked })}
+              />
+              <span>Tự đổi khi lỗi</span>
+            </label>
+
+            <label
+              className="checkbox-label"
+              style={{ fontSize: 11.5 }}
+              title="Đồng bộ Timezone, Locale và Accept-Language theo quốc gia của Proxy"
+            >
               <input
                 type="checkbox"
                 checked={activeTab.geoSync !== false}
@@ -1189,7 +1373,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
               <span>UA:</span>
               <select
                 className="select"
-                style={{ padding: '2px 5px', fontSize: 11, maxWidth: 165 }}
+                style={{ padding: '2px 5px', fontSize: 11, maxWidth: 160 }}
                 value={activeTab.userAgent}
                 onChange={(e) => void handleUpdateTabOptions({ userAgent: e.target.value })}
               >
@@ -1251,8 +1435,15 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
               Lỗi kết nối qua Proxy trên Tab này: <strong className="mono">{activeTab.lastError}</strong>
             </span>
           </div>
-          <button type="button" className="btn btn-sm btn-primary" onClick={() => void handleFailover()}>
-            Đổi nhanh sang Proxy sống cùng khu vực
+          <button
+            type="button"
+            className="btn btn-sm btn-primary"
+            onClick={() => void handleFailover()}
+            disabled={failoverLoading}
+          >
+            {failoverLoading
+              ? 'Đang kiểm thử proxy thay thế...'
+              : 'Đổi nhanh sang Proxy HTTPS sống tốc độ cao'}
           </button>
         </div>
       )}
@@ -1332,7 +1523,7 @@ export const BrowserView: React.FC<BrowserViewProps> = ({
                 Khung Trái (Đang chọn): {activeTab?.title || '—'}
               </span>
               <span className="badge badge-accent mono" style={{ fontSize: 10.5 }}>
-                {activeProxy ? `${countryCodeToFlag(activeProxy.countryCode)} ${activeProxy.host}` : 'Direct'}
+                {activeProxy ? `[${activeProxy.countryCode}] ${activeProxy.host}` : 'Direct'}
               </span>
             </div>
             <div ref={leftSplitRef} className="browser-split-canvas">

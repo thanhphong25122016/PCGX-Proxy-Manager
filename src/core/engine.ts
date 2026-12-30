@@ -27,7 +27,8 @@ import {
   sortSourcesByReliability,
 } from './harvester/harvester';
 import { benchmarkProxy } from './tester/benchmark';
-import { detectRealPublicIp, verifyProxy } from './tester/verifier';
+import { requestViaProxy } from './tester/proxyClient';
+import { detectRealPublicIp, isValidJudgeResponse, verifyProxy } from './tester/verifier';
 
 const MAX_RECENT_LOGS = 120;
 
@@ -39,6 +40,8 @@ export class ProxyManagerEngine extends EventEmitter {
   private scanPaused = false;
   private scanResumeResolvers: Array<() => void> = [];
   private recheckAbort: AbortController | null = null;
+  private recheckPaused = false;
+  private recheckResumeResolvers: Array<() => void> = [];
   private benchmarkAbort: AbortController | null = null;
   private autoRecheckTimer: NodeJS.Timeout | null = null;
   private autoHarvestTimer: NodeJS.Timeout | null = null;
@@ -91,6 +94,7 @@ export class ProxyManagerEngine extends EventEmitter {
   private createIdleRecheckProgress(): RecheckProgress {
     return {
       running: false,
+      paused: false,
       startedAt: null,
       finishedAt: null,
       targetUrl: '',
@@ -312,8 +316,11 @@ export class ProxyManagerEngine extends EventEmitter {
         const resolvers = this.scanResumeResolvers.splice(0);
         for (const resolve of resolvers) resolve();
       }
+      this.scanProgress.running = false;
+      this.scanProgress.paused = false;
       this.scanProgress.phase = 'stopped';
-      this.appendScanLog('warn', 'Người dùng đã dừng phiên dò tìm.');
+      this.scanProgress.finishedAt = new Date().toISOString();
+      this.appendScanLog('warn', 'Người dùng đã dừng hẳn phiên dò tìm.');
       this.emitScanProgress();
     }
     return this.getScanProgress();
@@ -358,6 +365,7 @@ export class ProxyManagerEngine extends EventEmitter {
 
     // Periodic progress emitter (every 400ms) to keep WebSocket traffic smooth
     const progressTicker = setInterval(() => {
+      if (signal.aborted) return;
       const elapsedSec = Math.max((Date.now() - startedMs) / 1000, 0.25);
       this.scanProgress.ratePerSec = Math.round(this.scanProgress.testedCount / elapsedSec);
       this.emitScanProgress();
@@ -443,7 +451,9 @@ export class ProxyManagerEngine extends EventEmitter {
           requestTimeoutMs: config.requestTimeoutMs,
           checkHttps: config.checkHttps,
           realIp: this.realIp,
+          signal,
         });
+        if (signal.aborted) break;
 
         this.scanProgress.testedCount += 1;
         if (result.tcpPassed) this.scanProgress.tcpPassed += 1;
@@ -523,20 +533,22 @@ export class ProxyManagerEngine extends EventEmitter {
     this.db.saveNow();
 
     const elapsedSec = Math.max((Date.now() - startedMs) / 1000, 0.25);
-    this.scanProgress.running = false;
-    this.scanProgress.paused = false;
-    this.scanProgress.finishedAt = finishedAt;
-    this.scanProgress.ratePerSec = Math.round(this.scanProgress.testedCount / elapsedSec);
-    this.scanProgress.phase = signal.aborted ? 'stopped' : 'completed';
+    if (this.scanAbort?.signal === signal) {
+      this.scanProgress.running = false;
+      this.scanProgress.paused = false;
+      this.scanProgress.finishedAt = finishedAt;
+      this.scanProgress.ratePerSec = Math.round(this.scanProgress.testedCount / elapsedSec);
+      this.scanProgress.phase = signal.aborted ? 'stopped' : 'completed';
 
-    this.appendScanLog(
-      'info',
-      signal.aborted
-        ? `Đã dừng sau khi kiểm thử ${this.scanProgress.testedCount} proxy (tìm thấy ${this.scanProgress.aliveFound} sống).`
-        : `Hoàn tất! Đã kiểm thử ${this.scanProgress.testedCount} proxy — tìm thấy ${this.scanProgress.aliveFound} proxy sống và cập nhật vào Kho.`,
-    );
+      this.appendScanLog(
+        'info',
+        signal.aborted
+          ? `Đã dừng sau khi kiểm thử ${this.scanProgress.testedCount} proxy (tìm thấy ${this.scanProgress.aliveFound} sống).`
+          : `Hoàn tất! Đã kiểm thử ${this.scanProgress.testedCount} proxy — tìm thấy ${this.scanProgress.aliveFound} proxy sống và cập nhật vào Kho.`,
+      );
 
-    this.emitScanProgress();
+      this.emitScanProgress();
+    }
     this.emitRealtime({ type: 'proxies:changed', payload: { reason: 'scan-finished' } });
     this.emitStats();
   }
@@ -693,8 +705,31 @@ export class ProxyManagerEngine extends EventEmitter {
     }
 
     this.recheckAbort = new AbortController();
+    this.recheckPaused = false;
+    this.recheckResumeResolvers = [];
+
+    if (targets.length === 0) {
+      this.recheckProgress = {
+        running: false,
+        paused: false,
+        startedAt: new Date().toISOString(),
+        finishedAt: new Date().toISOString(),
+        targetUrl: config.targetUrl?.trim() || 'Auto Judge',
+        total: 0,
+        completed: 0,
+        alive: 0,
+        dead: 0,
+        revived: 0,
+        newlyDead: 0,
+        results: [],
+      };
+      this.emitRecheckProgress();
+      return this.getRecheckProgress();
+    }
+
     this.recheckProgress = {
       running: true,
+      paused: false,
       startedAt: new Date().toISOString(),
       finishedAt: null,
       targetUrl: config.targetUrl?.trim() || 'Auto Judge',
@@ -712,11 +747,52 @@ export class ProxyManagerEngine extends EventEmitter {
     return this.getRecheckProgress();
   }
 
+  pauseRecheck(): RecheckProgress {
+    if (this.recheckProgress.running && !this.recheckPaused) {
+      this.recheckPaused = true;
+      this.recheckProgress.paused = true;
+      this.emitRecheckProgress();
+    }
+    return this.getRecheckProgress();
+  }
+
+  resumeRecheck(): RecheckProgress {
+    if (this.recheckProgress.running && this.recheckPaused) {
+      this.recheckPaused = false;
+      this.recheckProgress.paused = false;
+      const resolvers = this.recheckResumeResolvers.splice(0);
+      for (const resolve of resolvers) resolve();
+      this.emitRecheckProgress();
+    }
+    return this.getRecheckProgress();
+  }
+
   stopRecheck(): RecheckProgress {
     if (this.recheckProgress.running) {
       this.recheckAbort?.abort();
+      if (this.recheckPaused) {
+        this.recheckPaused = false;
+        const resolvers = this.recheckResumeResolvers.splice(0);
+        for (const resolve of resolvers) resolve();
+      }
+      this.recheckProgress.running = false;
+      this.recheckProgress.paused = false;
+      this.recheckProgress.finishedAt = new Date().toISOString();
+      this.emitRecheckProgress();
     }
     return this.getRecheckProgress();
+  }
+
+  private async waitIfRecheckPaused(signal: AbortSignal): Promise<void> {
+    if (!this.recheckPaused || signal.aborted) return;
+    await new Promise<void>((resolve) => {
+      const onAbort = () => resolve();
+      signal.addEventListener('abort', onAbort, { once: true });
+      this.recheckResumeResolvers.push(() => {
+        signal.removeEventListener('abort', onAbort);
+        resolve();
+      });
+    });
   }
 
   private async executeRecheckBatch(
@@ -733,10 +809,15 @@ export class ProxyManagerEngine extends EventEmitter {
     const timeoutMs = Math.min(Math.max(config.timeoutMs || 6000, 1500), 20000);
     const tcpTimeoutMs = Math.min(timeoutMs, 3000);
 
-    const ticker = setInterval(() => this.emitRecheckProgress(), 300);
+    const ticker = setInterval(() => {
+      if (!signal.aborted) this.emitRecheckProgress();
+    }, 300);
 
     const workers = Array.from({ length: Math.min(workersCount, Math.max(queue.length, 1)) }, async () => {
       while (queue.length > 0 && !signal.aborted) {
+        await this.waitIfRecheckPaused(signal);
+        if (signal.aborted) break;
+
         const item = queue.shift();
         if (!item) break;
         const { candidate, existing } = item;
@@ -747,7 +828,9 @@ export class ProxyManagerEngine extends EventEmitter {
           checkHttps: config.checkHttps,
           realIp: this.realIp,
           targetUrl: config.targetUrl?.trim() || undefined,
+          signal,
         });
+        if (signal.aborted) break;
 
         const checkedAt = new Date().toISOString();
         const prevStatus = existing?.status ?? 'unchecked';
@@ -824,9 +907,12 @@ export class ProxyManagerEngine extends EventEmitter {
     clearInterval(ticker);
 
     this.db.saveNow();
-    this.recheckProgress.running = false;
-    this.recheckProgress.finishedAt = new Date().toISOString();
-    this.emitRecheckProgress();
+    if (this.recheckAbort?.signal === signal) {
+      this.recheckProgress.running = false;
+      this.recheckProgress.paused = false;
+      this.recheckProgress.finishedAt = new Date().toISOString();
+      this.emitRecheckProgress();
+    }
     this.emitRealtime({ type: 'proxies:changed', payload: { reason: 'recheck-finished' } });
     this.emitStats();
   }
@@ -1027,35 +1113,182 @@ export class ProxyManagerEngine extends EventEmitter {
   }
 
   /**
-   * Pick the best alternative alive proxy (for Smart Failover or Auto-Rotate).
-   * Prefers same country -> same region -> fastest alive overall.
+   * Build a prioritized list of candidate alive proxies for Browser Failover / Auto-Rotate:
+   * prioritizes HTTPS-capable, high Quality Score, high bandwidth, low latency, and avoids
+   * recently failed proxies & failing /24 subnets.
+   */
+  private rankAlternativeCandidates(options: {
+    excludeProxyId?: string | null;
+    excludeProxyIds?: string[];
+    countryCode?: string;
+    region?: RegionCode | 'ALL';
+    sameRegionOnly?: boolean;
+    requireHttps?: boolean;
+  }): ProxyRecord[] {
+    const excluded = new Set<string>();
+    if (options.excludeProxyId) excluded.add(options.excludeProxyId);
+    for (const id of options.excludeProxyIds ?? []) {
+      if (id) excluded.add(id);
+    }
+
+    const failedSubnets = new Set<string>();
+    for (const id of excluded) {
+      const m = id.match(/(\d+\.\d+\.\d+)\.\d+/);
+      if (m) failedSubnets.add(m[1]);
+    }
+
+    const allAlive = this.db.listProxies({
+      status: 'alive',
+      sortBy: 'quality',
+      sortDir: 'desc',
+      limit: 600,
+    }).items;
+
+    let candidates = allAlive.filter((p) => !excluded.has(p.id));
+    if (candidates.length === 0) return [];
+
+    // Filter by HTTPS support first if requested and HTTPS candidates exist
+    if (options.requireHttps !== false) {
+      const httpsOnly = candidates.filter((p) => p.supportsHttps);
+      if (httpsOnly.length > 0) {
+        candidates = httpsOnly;
+      }
+    }
+
+    const subnetOf = (host: string) => {
+      const m = host.match(/^(\d+\.\d+\.\d+)\.\d+$/);
+      return m ? m[1] : '';
+    };
+
+    const scoreCandidate = (p: ProxyRecord): number => {
+      let s = p.qualityScore * 10;
+      if (p.supportsHttps) s += 350;
+      if (p.protocol === 'socks5' || p.protocol === 'https') s += 45;
+      if (p.anonymity === 'elite') s += 30;
+      if (p.speedKbps && p.speedKbps > 0) s += Math.min(200, Math.round(p.speedKbps / 20));
+      if (p.latencyMs != null) s += Math.max(0, 180 - Math.round(p.latencyMs / 8));
+      if (p.countryCode === 'XX') s -= 120;
+      // Strongly deprioritize proxies sharing a /24 subnet with a proxy that just failed
+      const sub = subnetOf(p.host);
+      if (sub && failedSubnets.has(sub)) s -= 260;
+      return s;
+    };
+
+    candidates.sort((a, b) => scoreCandidate(b) - scoreCandidate(a));
+
+    const cc = options.countryCode && options.countryCode !== 'ALL' ? options.countryCode.toUpperCase() : null;
+    const reg = options.region && options.region !== 'ALL' ? options.region : null;
+
+    if (cc) {
+      const sameCountry = candidates.filter((p) => p.countryCode === cc);
+      if (sameCountry.length > 0) {
+        if (options.sameRegionOnly) return sameCountry;
+        const rest = candidates.filter((p) => p.countryCode !== cc);
+        return [...sameCountry, ...rest];
+      }
+    }
+
+    if (reg) {
+      const sameRegion = candidates.filter((p) => p.region === reg);
+      if (sameRegion.length > 0) {
+        if (options.sameRegionOnly) return sameRegion;
+        const rest = candidates.filter((p) => p.region !== reg);
+        return [...sameRegion, ...rest];
+      }
+      if (options.sameRegionOnly) return [];
+    }
+
+    return candidates;
+  }
+
+  /**
+   * Pick the best alternative alive proxy synchronously from ranked DB candidates.
    */
   pickBestAlternativeProxy(options: {
     excludeProxyId?: string | null;
+    excludeProxyIds?: string[];
     countryCode?: string;
-    region?: RegionCode;
+    region?: RegionCode | 'ALL';
     sameRegionOnly?: boolean;
+    requireHttps?: boolean;
   }): ProxyRecord | null {
-    const allAlive = this.db.listProxies({
-      status: 'alive',
-      sortBy: 'latency',
-      sortDir: 'asc',
-      limit: 500,
-    }).items;
+    const ranked = this.rankAlternativeCandidates(options);
+    return ranked[0] ?? null;
+  }
 
-    const candidates = allAlive.filter((p) => p.id !== options.excludeProxyId);
-    if (candidates.length === 0) return null;
+  /**
+   * Pick a live-verified HTTPS-working high-quality proxy by probing top candidates in parallel.
+   * Prevents browser tabs from repeatedly hitting ERR_CONNECTION_CLOSED on stale free proxies.
+   */
+  async pickLiveVerifiedProxy(options: {
+    excludeProxyId?: string | null;
+    excludeProxyIds?: string[];
+    countryCode?: string;
+    region?: RegionCode | 'ALL';
+    sameRegionOnly?: boolean;
+    requireHttps?: boolean;
+    probeUrl?: string;
+    timeoutMs?: number;
+  }): Promise<ProxyRecord | null> {
+    const ranked = this.rankAlternativeCandidates(options);
+    if (ranked.length === 0) return null;
 
-    if (options.countryCode) {
-      const sameCountry = candidates.filter((p) => p.countryCode === options.countryCode);
-      if (sameCountry.length > 0) return sameCountry[0];
+    const probeUrl = options.probeUrl || 'https://1.1.1.1/cdn-cgi/trace';
+    const isCustomProbe = Boolean(options.probeUrl);
+    const timeoutMs = options.timeoutMs ?? 3800;
+
+    // Test up to 2 batches of 5 top candidates concurrently — return the FIRST live working proxy!
+    const batches = [ranked.slice(0, 5), ranked.slice(5, 10)].filter((b) => b.length > 0);
+    for (const batch of batches) {
+      const batchAbort = new AbortController();
+      let winner: ProxyRecord | null = null;
+
+      await new Promise<void>((resolve) => {
+        let remaining = batch.length;
+        for (const candidate of batch) {
+          void requestViaProxy(candidate, probeUrl, timeoutMs, {
+            signal: batchAbort.signal,
+            strictTls: !isCustomProbe && probeUrl.startsWith('https://'),
+          }).then((res) => {
+            if (!winner && isValidJudgeResponse(res, isCustomProbe)) {
+              winner = this.db.upsertProxy({
+                protocol: candidate.protocol,
+                host: candidate.host,
+                port: candidate.port,
+                status: 'alive',
+                latencyMs: res.latencyMs,
+                supportsHttps: probeUrl.startsWith('https://') ? true : candidate.supportsHttps,
+                incrementCheck: true,
+              });
+              batchAbort.abort();
+              resolve();
+              return;
+            }
+            if (!batchAbort.signal.aborted && res.error !== 'Aborted') {
+              this.db.markProxyFailed(candidate.id);
+            }
+            remaining -= 1;
+            if (remaining <= 0 && !winner) {
+              resolve();
+            }
+          });
+        }
+      });
+
+      if (winner) {
+        this.emitRealtime({ type: 'proxies:changed', payload: { reason: 'live-failover-pick' } });
+        this.emitStats();
+        return winner;
+      }
     }
-    if (options.region) {
-      const sameRegion = candidates.filter((p) => p.region === options.region);
-      if (sameRegion.length > 0) return sameRegion[0];
-      if (options.sameRegionOnly) return null;
-    }
-    return candidates[0];
+
+    // Fallback to top ranked DB candidate if offline or all probes timed out
+    return ranked[0] ?? null;
+  }
+
+  markProxyBrowserError(proxyId: string): void {
+    this.db.markProxyFailed(proxyId);
+    this.emitStats();
   }
 
   // =========================================================
@@ -1129,7 +1362,12 @@ export class ProxyManagerEngine extends EventEmitter {
   }
 
   stopBenchmark(): BenchmarkProgress {
-    this.benchmarkAbort?.abort();
+    if (this.benchmarkProgress.running) {
+      this.benchmarkAbort?.abort();
+      this.benchmarkProgress.running = false;
+      this.benchmarkProgress.finishedAt = new Date().toISOString();
+      this.emitRealtime({ type: 'benchmark:progress', payload: this.getBenchmarkProgress() });
+    }
     return this.getBenchmarkProgress();
   }
 

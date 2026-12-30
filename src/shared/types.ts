@@ -152,6 +152,7 @@ export interface RecheckItemResult {
 
 export interface RecheckProgress {
   running: boolean;
+  paused?: boolean;
   startedAt: string | null;
   finishedAt: string | null;
   targetUrl: string;
@@ -189,7 +190,7 @@ export interface ProxyFilterQuery {
   favoritesOnly?: boolean;
   staleMinMinutes?: number;
   search?: string;
-  sortBy?: 'latency' | 'quality' | 'speed' | 'lastChecked' | 'uptime' | 'country' | 'firstSeen';
+  sortBy?: 'latency' | 'quality' | 'speed' | 'lastChecked' | 'uptime' | 'country' | 'firstSeen' | 'host';
   sortDir?: 'asc' | 'desc';
   limit?: number;
   offset?: number;
@@ -338,6 +339,7 @@ export interface BrowserTabState {
   partition: string;
   incognito?: boolean;
   geoSync?: boolean;
+  autoFailover?: boolean;
   syncedTimezone?: string | null;
   syncedLocale?: string | null;
   title: string;
@@ -360,6 +362,7 @@ export interface BrowserWorkspaceTab {
   proxyId: string | null;
   incognito?: boolean;
   geoSync?: boolean;
+  autoFailover?: boolean;
   webrtcBlock: boolean;
   userAgent: string;
   autoRotateMinutes: number;

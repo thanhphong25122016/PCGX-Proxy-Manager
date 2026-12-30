@@ -1,6 +1,6 @@
 import { contextBridge, ipcRenderer } from 'electron';
 import { BrowserCookieItem, BrowserTabState, BrowserWorkspaceTab } from '../shared/types';
-import { SplitViewportBounds, ViewportBounds } from './tabManager';
+import { SplitViewportBounds, TabFailoverOptions, ViewportBounds } from './tabManager';
 
 const desktopBridge = {
   isDesktop: true as const,
@@ -14,6 +14,7 @@ const desktopBridge = {
       proxyId?: string | null;
       incognito?: boolean;
       geoSync?: boolean;
+      autoFailover?: boolean;
       webrtcBlock?: boolean;
       userAgent?: string;
       autoRotateMinutes?: number;
@@ -32,6 +33,7 @@ const desktopBridge = {
       tabId: string,
       opts: {
         geoSync?: boolean;
+        autoFailover?: boolean;
         webrtcBlock?: boolean;
         userAgent?: string;
         autoRotateMinutes?: number;
@@ -54,8 +56,8 @@ const desktopBridge = {
       tabId: string,
     ): Promise<{ ip: string | null; country: string | null; error?: string }> =>
       ipcRenderer.invoke('pcgx:tabs:checkIp', tabId),
-    failover: (tabId: string): Promise<BrowserTabState | null> =>
-      ipcRenderer.invoke('pcgx:tabs:failover', tabId),
+    failover: (tabId: string, opts?: TabFailoverOptions): Promise<BrowserTabState | null> =>
+      ipcRenderer.invoke('pcgx:tabs:failover', tabId, opts),
     setViewportBounds: (bounds: ViewportBounds): Promise<void> =>
       ipcRenderer.invoke('pcgx:tabs:setViewportBounds', bounds),
     setSplitViewportBounds: (split: SplitViewportBounds): Promise<void> =>

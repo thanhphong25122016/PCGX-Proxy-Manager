@@ -44,6 +44,7 @@ export interface DesktopBridge {
       proxyId?: string | null;
       incognito?: boolean;
       geoSync?: boolean;
+      autoFailover?: boolean;
       webrtcBlock?: boolean;
       userAgent?: string;
       autoRotateMinutes?: number;
@@ -60,6 +61,7 @@ export interface DesktopBridge {
       tabId: string,
       opts: {
         geoSync?: boolean;
+        autoFailover?: boolean;
         webrtcBlock?: boolean;
         userAgent?: string;
         autoRotateMinutes?: number;
@@ -74,7 +76,10 @@ export interface DesktopBridge {
     ) => Promise<{ imported: number; failed: number }>;
     removeCookie: (tabId: string, url: string, name: string) => Promise<boolean>;
     checkIp: (tabId: string) => Promise<{ ip: string | null; country: string | null; error?: string }>;
-    failover: (tabId: string) => Promise<BrowserTabState | null>;
+    failover: (
+      tabId: string,
+      opts?: { region?: RegionCode | 'ALL'; countryCode?: string; sameRegionOnly?: boolean },
+    ) => Promise<BrowserTabState | null>;
     setViewportBounds: (bounds: DesktopViewportRect & { visible: boolean }) => Promise<void>;
     setSplitViewportBounds: (split: {
       visible: boolean;
@@ -258,9 +263,12 @@ export const api = {
 
   pickFailoverProxy: (payload: {
     excludeProxyId?: string | null;
+    excludeProxyIds?: string[];
     countryCode?: string;
-    region?: RegionCode;
+    region?: RegionCode | 'ALL';
     sameRegionOnly?: boolean;
+    requireHttps?: boolean;
+    verifyLive?: boolean;
   }) =>
     apiFetch<{ proxy: ProxyRecord }>('/api/proxies/failover', {
       method: 'POST',
@@ -353,6 +361,8 @@ export const api = {
       body: JSON.stringify(cfg),
     }),
 
+  pauseRecheck: () => apiFetch<RecheckProgress>('/api/recheck/pause', { method: 'POST' }),
+  resumeRecheck: () => apiFetch<RecheckProgress>('/api/recheck/resume', { method: 'POST' }),
   stopRecheck: () => apiFetch<RecheckProgress>('/api/recheck/stop', { method: 'POST' }),
 
   // Workspaces

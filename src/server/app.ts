@@ -66,7 +66,7 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
     res.json({
       ok: true,
       app: 'PCGX Proxy Manager',
-      version: '2.0.0',
+      version: '2.0.1',
       runtimeMode,
       platform: process.platform,
     });
@@ -205,19 +205,35 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
     res.json(engine.stopBenchmark());
   });
 
-  app.post('/api/proxies/failover', (req, res) => {
-    const { excludeProxyId, countryCode, region, sameRegionOnly } = (req.body ?? {}) as {
-      excludeProxyId?: string | null;
-      countryCode?: string;
-      region?: RegionCode;
-      sameRegionOnly?: boolean;
-    };
-    const proxy = engine.pickBestAlternativeProxy({
-      excludeProxyId,
-      countryCode,
-      region,
-      sameRegionOnly,
-    });
+  app.post('/api/proxies/failover', async (req, res) => {
+    const { excludeProxyId, excludeProxyIds, countryCode, region, sameRegionOnly, requireHttps, verifyLive } =
+      (req.body ?? {}) as {
+        excludeProxyId?: string | null;
+        excludeProxyIds?: string[];
+        countryCode?: string;
+        region?: RegionCode;
+        sameRegionOnly?: boolean;
+        requireHttps?: boolean;
+        verifyLive?: boolean;
+      };
+    const proxy =
+      verifyLive === false
+        ? engine.pickBestAlternativeProxy({
+            excludeProxyId,
+            excludeProxyIds,
+            countryCode,
+            region,
+            sameRegionOnly,
+            requireHttps: requireHttps !== false,
+          })
+        : await engine.pickLiveVerifiedProxy({
+            excludeProxyId,
+            excludeProxyIds,
+            countryCode,
+            region,
+            sameRegionOnly,
+            requireHttps: requireHttps !== false,
+          });
     if (!proxy) {
       res.status(404).json({ error: 'Không tìm thấy proxy sống thay thế phù hợp.' });
       return;
@@ -399,6 +415,14 @@ export async function startApiServer(options: CreateServerOptions): Promise<Serv
       checkHttps: body.checkHttps ?? true,
     });
     res.json(progress);
+  });
+
+  app.post('/api/recheck/pause', (_req, res) => {
+    res.json(engine.pauseRecheck());
+  });
+
+  app.post('/api/recheck/resume', (_req, res) => {
+    res.json(engine.resumeRecheck());
   });
 
   app.post('/api/recheck/stop', (_req, res) => {

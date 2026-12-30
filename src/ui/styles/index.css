@@ -1846,3 +1846,73 @@ body {
     grid-template-columns: 1fr;
   }
 }
+
+/* ==========================================================================
+   PCGX v2.0.1 — Clickable Sortable Table Headers & Browser Region Filter Bar
+   ========================================================================== */
+
+.th-sort-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  border: none;
+  background: transparent;
+  padding: 2px 4px;
+  margin: -2px -4px;
+  border-radius: 4px;
+  font: inherit;
+  font-size: 10.5px;
+  font-weight: 600;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--text-muted);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.th-sort-btn:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+
+.th-sort-btn.active {
+  color: var(--accent);
+  background: var(--accent-soft);
+}
+
+.th-sort-arrow {
+  font-size: 9px;
+  line-height: 1;
+  opacity: 0.75;
+}
+
+.th-sort-btn.active .th-sort-arrow {
+  opacity: 1;
+}
+
+.browser-proxy-filter-bar {
+  background: var(--bg-sidebar);
+  border-bottom: 1px solid var(--border-subtle);
+  padding: 6px 10px;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 7px;
+  flex-shrink: 0;
+}
+
+.iso-code-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 24px;
+  padding: 1px 4px;
+  border-radius: 3px;
+  font-size: 10px;
+  font-weight: 600;
+  background: var(--bg-input);
+  border: 1px solid var(--border-subtle);
+  color: var(--text-secondary);
+  flex-shrink: 0;
+}

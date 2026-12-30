@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Copy,
   Download,
@@ -9,6 +9,7 @@ import {
   RefreshCw,
   Search,
   Server,
+  Square,
   Star,
   Trash2,
   Zap,
@@ -25,7 +26,7 @@ import {
   QualityGrade,
   RegionCode,
 } from '../../shared/types';
-import { REGION_LABELS, countryCodeToFlag } from '../../shared/regions';
+import { REGION_LABELS } from '../../shared/regions';
 import { formatProxyUrl } from '../../shared/parser';
 import { api } from '../lib/api';
 import {
@@ -51,12 +52,22 @@ interface DirectoryViewProps {
   onOpenInBrowserTab: (proxy: ProxyRecord) => void;
   onPinToGateway: (proxy: ProxyRecord) => void;
   onStartBenchmark: (proxyIds?: string[]) => void;
+  onStopBenchmark?: () => void;
   onOpenImport: () => void;
   onEditProxy: (proxy: ProxyRecord) => void;
   onGoToHarvester: () => void;
   onBulkRecheck: (proxyIds: string[]) => Promise<void> | void;
-  onToast: (msg: string, tone?: 'success' | 'warning' | 'danger') => void;
+  onToast: (msg: string, tone?: 'info' | 'success' | 'warning' | 'danger') => void;
   onDataMutated: () => void;
+}
+
+type SortField = NonNullable<ProxyFilterQuery['sortBy']>;
+
+function defaultDirForSort(field: SortField): 'asc' | 'desc' {
+  if (field === 'quality' || field === 'speed' || field === 'uptime' || field === 'lastChecked') {
+    return 'desc';
+  }
+  return 'asc';
 }
 
 export const DirectoryView: React.FC<DirectoryViewProps> = ({
@@ -66,6 +77,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
   onOpenInBrowserTab,
   onPinToGateway,
   onStartBenchmark,
+  onStopBenchmark,
   onOpenImport,
   onEditProxy,
   onGoToHarvester,
@@ -92,7 +104,9 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
   const [siteKey, setSiteKey] = useState<string>('');
   const [maxLatencyMs, setMaxLatencyMs] = useState<number>(0);
   const [httpsOnly, setHttpsOnly] = useState(false);
-  const [sortBy, setSortBy] = useState<ProxyFilterQuery['sortBy']>('quality');
+  const [sortBy, setSortBy] = useState<SortField>('quality');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('desc');
+  const hasLoadedOnceRef = useRef(false);
 
   useEffect(() => {
     if (!preset) return;
@@ -103,6 +117,25 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
     if (preset.grade !== undefined) setGrade(preset.grade);
     if (preset.ipType !== undefined) setIpType(preset.ipType);
   }, [preset?.seq]);
+
+  const handleSortHeaderClick = (field: SortField) => {
+    if (sortBy === field) {
+      setSortDir((prev) => (prev === 'asc' ? 'desc' : 'asc'));
+    } else {
+      setSortBy(field);
+      setSortDir(defaultDirForSort(field));
+    }
+  };
+
+  const handleSortDropdownChange = (field: SortField) => {
+    setSortBy(field);
+    setSortDir(defaultDirForSort(field));
+  };
+
+  const renderSortArrow = (field: SortField) => {
+    if (sortBy !== field) return <span className="th-sort-arrow">⇅</span>;
+    return <span className="th-sort-arrow">{sortDir === 'asc' ? '▲' : '▼'}</span>;
+  };
 
   const activeFilter: ProxyFilterQuery = useMemo(
     () => ({
@@ -118,7 +151,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
       httpsOnly: httpsOnly || undefined,
       search: search.trim() || undefined,
       sortBy,
-      sortDir: sortBy === 'quality' || sortBy === 'speed' || sortBy === 'uptime' ? 'desc' : 'asc',
+      sortDir,
       limit: 500,
     }),
     [
@@ -134,31 +167,46 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
       httpsOnly,
       search,
       sortBy,
+      sortDir,
     ],
   );
 
-  const loadData = useCallback(async () => {
-    setLoading(true);
-    try {
-      const [treeRes, listRes] = await Promise.all([
-        api.getGeoTree(),
-        api.listProxies(activeFilter),
-      ]);
-      setRegions(treeRes.regions);
-      setProxies(listRes.items);
-      setTotal(listRes.total);
-      setSelectedIds((prev) => {
-        if (prev.size === 0) return prev;
-        const valid = new Set(listRes.items.map((x) => x.id));
-        const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
-        return next.size === prev.size ? prev : next;
-      });
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Không thể tải danh sách proxy', 'danger');
-    } finally {
-      setLoading(false);
+  const loadData = useCallback(
+    async (silent = false) => {
+      if (!silent || !hasLoadedOnceRef.current) setLoading(true);
+      try {
+        const [treeRes, listRes] = await Promise.all([
+          api.getGeoTree(),
+          api.listProxies(activeFilter),
+        ]);
+        hasLoadedOnceRef.current = true;
+        setRegions(treeRes.regions);
+        setProxies(listRes.items);
+        setTotal(listRes.total);
+        setSelectedIds((prev) => {
+          if (prev.size === 0) return prev;
+          const valid = new Set(listRes.items.map((x) => x.id));
+          const next = new Set(Array.from(prev).filter((id) => valid.has(id)));
+          return next.size === prev.size ? prev : next;
+        });
+      } catch (err) {
+        onToast(err instanceof Error ? err.message : 'Không thể tải danh sách proxy', 'danger');
+      } finally {
+        setLoading(false);
+      }
+    },
+    [activeFilter, onToast],
+  );
+
+  useEffect(() => {
+    void loadData(false);
+  }, [loadData]);
+
+  useEffect(() => {
+    if (refreshSignal > 0) {
+      void loadData(true);
     }
-  }, [activeFilter, onToast]);
+  }, [refreshSignal, loadData]);
 
   const allSelected = proxies.length > 0 && selectedIds.size === proxies.length;
 
@@ -184,7 +232,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
     await Promise.all(ids.map((id) => api.updateProxyMeta(id, { isFavorite: true })));
     setSelectedIds(new Set());
     onDataMutated();
-    await loadData();
+    await loadData(true);
     onToast(`Đã thêm ${ids.length} proxy vào nhóm ★ Yêu thích`);
   };
 
@@ -193,13 +241,9 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
     await Promise.all(ids.map((id) => api.deleteProxy(id)));
     setSelectedIds(new Set());
     onDataMutated();
-    await loadData();
+    await loadData(true);
     onToast(`Đã xóa ${ids.length} proxy đã chọn`);
   };
-
-  useEffect(() => {
-    void loadData();
-  }, [loadData, refreshSignal]);
 
   const totalAliveInTree = useMemo(
     () => regions.reduce((sum, r) => sum + r.aliveCount, 0),
@@ -213,7 +257,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
         .find((c) => c.countryCode === selectedCountry);
       const regLabel = selectedRegion !== 'ALL' ? REGION_LABELS[selectedRegion] : '';
       return country
-        ? `${regLabel ? `${regLabel} › ` : ''}${country.flag} ${country.countryName}`
+        ? `${regLabel ? `${regLabel} › ` : ''}${country.countryName} (${country.countryCode})`
         : selectedCountry;
     }
     if (selectedRegion !== 'ALL') return REGION_LABELS[selectedRegion];
@@ -246,7 +290,7 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
     try {
       const res = await api.testSingleProxy(proxy.id);
       onDataMutated();
-      await loadData();
+      await loadData(true);
       if (res.result.newStatus === 'alive') {
         onToast(
           `Sống OK: ${proxy.host}:${proxy.port} — ${res.result.newLatencyMs ?? '?'}ms`,
@@ -376,8 +420,22 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                             setSelectedCountry(c.countryCode);
                           }}
                         >
-                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-                            {c.flag} {c.countryName}
+                          <span
+                            style={{
+                              display: 'inline-flex',
+                              alignItems: 'center',
+                              gap: 5,
+                              overflow: 'hidden',
+                              textOverflow: 'ellipsis',
+                              whiteSpace: 'nowrap',
+                            }}
+                          >
+                            <span className="mono" style={{ fontSize: 10.5, opacity: 0.72 }}>
+                              {c.countryCode}
+                            </span>
+                            <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                              {c.countryName}
+                            </span>
                           </span>
                           <span className="mono">{c.aliveCount}</span>
                         </button>
@@ -460,14 +518,14 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
               id="directory-sort"
               className="select"
               value={sortBy}
-              onChange={(e) => setSortBy(e.target.value as ProxyFilterQuery['sortBy'])}
+              onChange={(e) => handleSortDropdownChange(e.target.value as SortField)}
             >
               <option value="quality">Xếp: Điểm S→C</option>
               <option value="speed">Xếp: Tốc độ cao</option>
               <option value="latency">Xếp: Ping thấp</option>
+              <option value="country">Xếp: Vị trí / Quốc gia</option>
               <option value="uptime">Xếp: Uptime cao</option>
               <option value="lastChecked">Xếp: Mới kiểm tra</option>
-              <option value="country">Xếp: Quốc gia</option>
             </select>
 
             <label className="checkbox-label">
@@ -589,21 +647,30 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
               </div>
 
               <div style={{ display: 'flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' }}>
-                <button
-                  type="button"
-                  className="btn btn-sm"
-                  onClick={() => onStartBenchmark()}
-                  disabled={benchmarkProgress?.running}
-                  title="Đo băng thông tải thực & kiểm tra mở khóa Google / Cloudflare / YouTube cho các proxy sống"
-                >
-                  <Zap size={13} />
-                  <span>
-                    {benchmarkProgress?.running
-                      ? `Đang đo (${benchmarkProgress.completed}/${benchmarkProgress.total})`
-                      : 'Đo Tốc độ & Ma trận'}
-                  </span>
-                </button>
-                <button type="button" className="btn btn-sm" onClick={() => void loadData()}>
+                {benchmarkProgress?.running ? (
+                  <button
+                    type="button"
+                    className="btn btn-sm btn-danger"
+                    onClick={() => onStopBenchmark?.()}
+                    title="Dừng tiến trình đo tốc độ & ma trận"
+                  >
+                    <Square size={12} />
+                    <span>
+                      Dừng đo ({benchmarkProgress.completed}/{benchmarkProgress.total})
+                    </span>
+                  </button>
+                ) : (
+                  <button
+                    type="button"
+                    className="btn btn-sm"
+                    onClick={() => onStartBenchmark()}
+                    title="Đo băng thông tải thực & kiểm tra mở khóa Google / Cloudflare / YouTube cho các proxy sống"
+                  >
+                    <Zap size={13} />
+                    <span>Đo Tốc độ &amp; Ma trận</span>
+                  </button>
+                )}
+                <button type="button" className="btn btn-sm" onClick={() => void loadData(false)} title="Làm mới danh sách">
                   <RefreshCw size={13} />
                 </button>
                 <button type="button" className="btn btn-sm" onClick={() => handleExport('txt')}>
@@ -660,10 +727,67 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                       <span>★</span>
                     </div>
                   </th>
-                  <th>Proxy</th>
-                  <th>Hạng / Loại</th>
-                  <th>Vị trí</th>
-                  <th>Ping / Tốc độ</th>
+                  <th>
+                    <button
+                      id="th-sort-host"
+                      type="button"
+                      className={`th-sort-btn ${sortBy === 'host' ? 'active' : ''}`}
+                      onClick={() => handleSortHeaderClick('host')}
+                      title="Sắp xếp theo địa chỉ IP / Host"
+                    >
+                      <span>Proxy</span>
+                      {renderSortArrow('host')}
+                    </button>
+                  </th>
+                  <th>
+                    <button
+                      id="th-sort-quality"
+                      type="button"
+                      className={`th-sort-btn ${sortBy === 'quality' ? 'active' : ''}`}
+                      onClick={() => handleSortHeaderClick('quality')}
+                      title="Bấm để sắp xếp theo Hạng / Điểm chất lượng (S→C hoặc C→S)"
+                    >
+                      <span>Hạng / Loại</span>
+                      {renderSortArrow('quality')}
+                    </button>
+                  </th>
+                  <th>
+                    <button
+                      id="th-sort-country"
+                      type="button"
+                      className={`th-sort-btn ${sortBy === 'country' ? 'active' : ''}`}
+                      onClick={() => handleSortHeaderClick('country')}
+                      title="Bấm để sắp xếp theo Vị trí / Quốc gia (A–Z hoặc Z–A)"
+                    >
+                      <span>Vị trí</span>
+                      {renderSortArrow('country')}
+                    </button>
+                  </th>
+                  <th>
+                    <div style={{ display: 'inline-flex', alignItems: 'center', gap: 4 }}>
+                      <button
+                        id="th-sort-latency"
+                        type="button"
+                        className={`th-sort-btn ${sortBy === 'latency' ? 'active' : ''}`}
+                        onClick={() => handleSortHeaderClick('latency')}
+                        title="Bấm để sắp xếp theo độ trễ Ping (ms)"
+                      >
+                        <span>Ping</span>
+                        {renderSortArrow('latency')}
+                      </button>
+                      <span style={{ opacity: 0.45 }}>/</span>
+                      <button
+                        id="th-sort-speed"
+                        type="button"
+                        className={`th-sort-btn ${sortBy === 'speed' ? 'active' : ''}`}
+                        onClick={() => handleSortHeaderClick('speed')}
+                        title="Bấm để sắp xếp theo Tốc độ tải (KB/s - MB/s)"
+                      >
+                        <span>Tốc độ</span>
+                        {renderSortArrow('speed')}
+                      </button>
+                    </div>
+                  </th>
                   <th>Ma trận</th>
                   <th style={{ textAlign: 'right' }}>Thao tác</th>
                 </tr>
@@ -738,11 +862,32 @@ export const DirectoryView: React.FC<DirectoryViewProps> = ({
                         </div>
                       </td>
                       <td>
-                        <div style={{ fontWeight: 500, whiteSpace: 'nowrap', maxWidth: 118, overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                          {countryCodeToFlag(p.countryCode)} {p.countryName}
+                        <div
+                          style={{
+                            display: 'flex',
+                            alignItems: 'center',
+                            gap: 5,
+                            fontWeight: 500,
+                            whiteSpace: 'nowrap',
+                            maxWidth: 122,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
+                        >
+                          <span className="iso-code-pill mono">{p.countryCode}</span>
+                          <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                            {p.countryName}
+                          </span>
                         </div>
                         <div
-                          style={{ fontSize: 11, color: 'var(--text-muted)', whiteSpace: 'nowrap', maxWidth: 118, overflow: 'hidden', textOverflow: 'ellipsis' }}
+                          style={{
+                            fontSize: 11,
+                            color: 'var(--text-muted)',
+                            whiteSpace: 'nowrap',
+                            maxWidth: 122,
+                            overflow: 'hidden',
+                            textOverflow: 'ellipsis',
+                          }}
                           title={REGION_LABELS[p.region]}
                         >
                           {p.city ? `${p.city} • ${p.region}` : p.region}

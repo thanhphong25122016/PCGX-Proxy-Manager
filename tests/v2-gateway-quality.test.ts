@@ -5,6 +5,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { ProxyDatabase } from '../src/core/db/database';
 import { ProxyManagerEngine } from '../src/core/engine';
 import { classifyIpType, computeQualityScore } from '../src/core/tester/quality';
+import { isValidJudgeResponse } from '../src/core/tester/verifier';
 import { startApiServer } from '../src/server/app';
 import { getGeoFingerprint } from '../src/shared/geoFingerprint';
 
@@ -133,6 +134,51 @@ describe('PCGX v2.0 Quality Intelligence & Geo-Fingerprint', () => {
     const fallback = getGeoFingerprint('XX');
     expect(fallback.timezone).toBe('UTC');
     expect(fallback.locale).toBe('en-US');
+  });
+
+  it('rejects 302 redirects and HTML captive portals in strict default judge validation', () => {
+    expect(
+      isValidJudgeResponse(
+        { ok: true, statusCode: 302, headers: {}, body: 'Redirecting 1.2.3.4', latencyMs: 50 },
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      isValidJudgeResponse(
+        {
+          ok: true,
+          statusCode: 200,
+          headers: {},
+          body: '<html><body>Blocked by proxy 1.2.3.4</body></html>',
+          latencyMs: 50,
+        },
+        false,
+      ),
+    ).toBe(false);
+    expect(
+      isValidJudgeResponse(
+        {
+          ok: true,
+          statusCode: 200,
+          headers: {},
+          body: 'fl=123\nip=43.213.46.8\nts=1234',
+          latencyMs: 42,
+        },
+        false,
+      ),
+    ).toBe(true);
+    expect(
+      isValidJudgeResponse(
+        {
+          ok: true,
+          statusCode: 200,
+          headers: {},
+          body: JSON.stringify({ ip: '103.152.165.42' }),
+          latencyMs: 35,
+        },
+        false,
+      ),
+    ).toBe(true);
   });
 });
 
@@ -369,7 +415,7 @@ describe('PCGX v2.0 Local Proxy Gateway (HTTP, CONNECT, SOCKS5, Failover) & V2 A
 
     // 4. Verify V2 REST API responses
     const healthRes = await fetch(`${apiSrv.url}/api/health`).then((r) => r.json());
-    expect(healthRes.version).toBe('2.0.0');
+    expect(healthRes.version).toBe('2.0.1');
 
     const geoRes = await fetch(`${apiSrv.url}/api/geo/tree`);
     expect(geoRes.status).toBe(200);
@@ -382,6 +428,28 @@ describe('PCGX v2.0 Local Proxy Gateway (HTTP, CONNECT, SOCKS5, Failover) & V2 A
     expect(listRes.status).toBe(200);
     const listJson = (await listRes.json()) as { items: unknown[]; total: number };
     expect(listJson.total).toBeGreaterThanOrEqual(2);
+
+    // Verify NULL-last speed sorting & host sorting via API
+    const speedAsc = await fetch(`${apiSrv.url}/api/proxies?status=alive&sortBy=speed&sortDir=asc`);
+    expect(speedAsc.status).toBe(200);
+    const hostAsc = await fetch(`${apiSrv.url}/api/proxies?status=alive&sortBy=host&sortDir=asc`);
+    expect(hostAsc.status).toBe(200);
+
+    // Verify live-verified failover skips dead port 1 and selects real working upstreamSrv
+    const livePick = await engine.pickLiveVerifiedProxy({
+      probeUrl: `http://127.0.0.1:${targetSrv.port}/live-probe`,
+      timeoutMs: 2500,
+    });
+    expect(livePick).not.toBeNull();
+    expect(livePick?.port).toBe(upstreamSrv.port);
+
+    // Verify recheck pause/resume/stop endpoints respond cleanly
+    const pauseRec = await fetch(`${apiSrv.url}/api/recheck/pause`, { method: 'POST' });
+    expect(pauseRec.status).toBe(200);
+    const resumeRec = await fetch(`${apiSrv.url}/api/recheck/resume`, { method: 'POST' });
+    expect(resumeRec.status).toBe(200);
+    const stopRec = await fetch(`${apiSrv.url}/api/recheck/stop`, { method: 'POST' });
+    expect(stopRec.status).toBe(200);
 
     const gwRes = await fetch(`${apiSrv.url}/api/gateway/status`).then((r) => r.json());
     expect(gwRes.running).toBe(true);

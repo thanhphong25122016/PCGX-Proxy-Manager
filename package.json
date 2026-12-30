@@ -1,6 +1,6 @@
 {
   "name": "pcgx-proxy-manager",
-  "version": "2.0.0",
+  "version": "2.0.1",
   "description": "PCGX Proxy Manager v2.0 — Pro Proxy Intelligence (Quality S/A/B/C, Bandwidth, Site Matrix), Local HTTP/SOCKS5 Proxy Gateway & Windows System Proxy, Multi-Tab Split-View Browser with Geo-Sync & Cookie Manager, Command Dashboard, and System Tray (Windows Desktop & Web).",
   "author": "PCGX",
   "license": "MIT",

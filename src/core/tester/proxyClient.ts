@@ -28,6 +28,11 @@ export interface ProxyHttpResponse {
   error?: string;
 }
 
+export interface RequestViaProxyOptions {
+  signal?: AbortSignal;
+  strictTls?: boolean;
+}
+
 const MAX_BODY_BYTES = 128 * 1024;
 const USER_AGENT =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/134.0.0.0 Safari/537.36';
@@ -35,20 +40,36 @@ const USER_AGENT =
 /**
  * Stage 0: Fast TCP reachability probe before investing in protocol handshakes.
  */
-export function tcpProbe(host: string, port: number, timeoutMs = 2500): Promise<TcpProbeResult> {
+export function tcpProbe(
+  host: string,
+  port: number,
+  timeoutMs = 2500,
+  signal?: AbortSignal,
+): Promise<TcpProbeResult> {
   return new Promise((resolve) => {
     const start = Date.now();
+    if (signal?.aborted) {
+      resolve({ open: false, connectMs: 0, error: 'Aborted' });
+      return;
+    }
+
     let settled = false;
     const socket = net.createConnection({ host, port });
+
+    const onAbort = () => {
+      done({ open: false, connectMs: Date.now() - start, error: 'Aborted' });
+    };
 
     const done = (result: TcpProbeResult) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       socket.removeAllListeners();
       socket.destroy();
       resolve(result);
     };
 
+    signal?.addEventListener('abort', onAbort, { once: true });
     socket.setTimeout(timeoutMs);
 
     socket.once('connect', () => {
@@ -78,8 +99,20 @@ export async function requestViaProxy(
   proxy: ProxyEndpoint,
   targetUrl: string,
   timeoutMs = 6000,
+  opts?: RequestViaProxyOptions,
 ): Promise<ProxyHttpResponse> {
   const start = Date.now();
+  if (opts?.signal?.aborted) {
+    return {
+      ok: false,
+      statusCode: 0,
+      headers: {},
+      body: '',
+      latencyMs: 0,
+      error: 'Aborted',
+    };
+  }
+
   let parsedTarget: URL;
   try {
     parsedTarget = new URL(targetUrl);
@@ -94,14 +127,17 @@ export async function requestViaProxy(
     };
   }
 
+  const strictTls = Boolean(opts?.strictTls);
+  const signal = opts?.signal;
+
   try {
     if (proxy.protocol === 'socks4' || proxy.protocol === 'socks5') {
-      return await requestViaSocksProxy(proxy, parsedTarget, timeoutMs, start);
+      return await requestViaSocksProxy(proxy, parsedTarget, timeoutMs, start, strictTls, signal);
     }
     if (parsedTarget.protocol === 'https:') {
-      return await requestHttpsViaHttpConnect(proxy, parsedTarget, timeoutMs, start);
+      return await requestHttpsViaHttpConnect(proxy, parsedTarget, timeoutMs, start, strictTls, signal);
     }
-    return await requestHttpViaHttpProxy(proxy, parsedTarget, timeoutMs, start);
+    return await requestHttpViaHttpProxy(proxy, parsedTarget, timeoutMs, start, signal);
   } catch (err) {
     return {
       ok: false,
@@ -119,14 +155,38 @@ function requestHttpViaHttpProxy(
   target: URL,
   timeoutMs: number,
   start: number,
+  signal?: AbortSignal,
 ): Promise<ProxyHttpResponse> {
   return new Promise((resolve) => {
     let settled = false;
+    let req: http.ClientRequest | null = null;
+
+    const onAbort = () => {
+      try {
+        req?.destroy(new Error('Aborted'));
+      } catch {}
+      finish({
+        ok: false,
+        statusCode: 0,
+        headers: {},
+        body: '',
+        latencyMs: Date.now() - start,
+        error: 'Aborted',
+      });
+    };
+
     const finish = (res: ProxyHttpResponse) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       resolve(res);
     };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     const headers: Record<string, string> = {
       Host: target.host,
@@ -148,7 +208,7 @@ function requestHttpViaHttpProxy(
     };
 
     const client = proxy.protocol === 'https' ? https : http;
-    const req = client.request(reqOptions, (res) => {
+    req = client.request(reqOptions, (res) => {
       const chunks: Buffer[] = [];
       let totalBytes = 0;
 
@@ -184,7 +244,7 @@ function requestHttpViaHttpProxy(
     });
 
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error('Proxy HTTP request timeout'));
+      req?.destroy(new Error('Proxy HTTP request timeout'));
     });
 
     req.on('error', (err) => {
@@ -207,15 +267,29 @@ function requestHttpsViaHttpConnect(
   target: URL,
   timeoutMs: number,
   start: number,
+  strictTls: boolean,
+  signal?: AbortSignal,
 ): Promise<ProxyHttpResponse> {
   return new Promise((resolve) => {
     let settled = false;
     let tlsSocket: tls.TLSSocket | null = null;
     let connectReq: http.ClientRequest | null = null;
 
+    const onAbort = () => {
+      finish({
+        ok: false,
+        statusCode: 0,
+        headers: {},
+        body: '',
+        latencyMs: Date.now() - start,
+        error: 'Aborted',
+      });
+    };
+
     const finish = (res: ProxyHttpResponse) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       clearTimeout(globalTimer);
       try {
         tlsSocket?.destroy();
@@ -225,6 +299,12 @@ function requestHttpsViaHttpConnect(
       } catch {}
       resolve(res);
     };
+
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     const globalTimer = setTimeout(() => {
       finish({
@@ -257,6 +337,10 @@ function requestHttpsViaHttpConnect(
     });
 
     connectReq.on('connect', (res, socket, head) => {
+      if (settled) {
+        socket.destroy();
+        return;
+      }
       if (res.statusCode !== 200) {
         socket.destroy();
         finish({
@@ -276,13 +360,13 @@ function requestHttpsViaHttpConnect(
 
       tlsSocket = tls.connect({
         socket,
-        servername: target.hostname,
-        rejectUnauthorized: false,
+        servername: net.isIP(target.hostname) ? undefined : target.hostname,
+        rejectUnauthorized: strictTls,
       });
 
       tlsSocket.once('secureConnect', () => {
         const remaining = Math.max(1000, timeoutMs - (Date.now() - start));
-        sendRawHttpOverSocket(tlsSocket!, target, remaining, start)
+        sendRawHttpOverSocket(tlsSocket!, target, remaining, start, signal)
           .then(finish)
           .catch((err) =>
             finish({
@@ -328,31 +412,59 @@ async function requestViaSocksProxy(
   target: URL,
   timeoutMs: number,
   start: number,
+  strictTls: boolean,
+  signal?: AbortSignal,
 ): Promise<ProxyHttpResponse> {
   const isHttps = target.protocol === 'https:';
   const targetPort = target.port ? Number(target.port) : isHttps ? 443 : 80;
 
-  const { socket } = await SocksClient.createConnection({
-    proxy: {
-      host: proxy.host,
-      port: proxy.port,
-      type: proxy.protocol === 'socks4' ? 4 : 5,
-      userId: proxy.username || undefined,
-      password: proxy.password || undefined,
-    },
-    command: 'connect',
-    destination: {
-      host: target.hostname,
-      port: targetPort,
-    },
-    timeout: timeoutMs,
-  });
+  if (signal?.aborted) {
+    return { ok: false, statusCode: 0, headers: {}, body: '', latencyMs: 0, error: 'Aborted' };
+  }
+
+  let abortReject: ((err: Error) => void) | null = null;
+  const onAbortBeforeConnect = () => {
+    abortReject?.(new Error('Aborted'));
+  };
+  signal?.addEventListener('abort', onAbortBeforeConnect, { once: true });
+
+  let socket: net.Socket;
+  try {
+    const conn = await Promise.race([
+      SocksClient.createConnection({
+        proxy: {
+          host: proxy.host,
+          port: proxy.port,
+          type: proxy.protocol === 'socks4' ? 4 : 5,
+          userId: proxy.username || undefined,
+          password: proxy.password || undefined,
+        },
+        command: 'connect',
+        destination: {
+          host: target.hostname,
+          port: targetPort,
+        },
+        timeout: timeoutMs,
+      }),
+      new Promise<never>((_resolve, reject) => {
+        abortReject = reject;
+      }),
+    ]);
+    socket = conn.socket;
+  } finally {
+    signal?.removeEventListener('abort', onAbortBeforeConnect);
+  }
+
+  if (signal?.aborted) {
+    socket.destroy();
+    return { ok: false, statusCode: 0, headers: {}, body: '', latencyMs: Date.now() - start, error: 'Aborted' };
+  }
 
   const remaining = Math.max(1000, timeoutMs - (Date.now() - start));
 
   if (!isHttps) {
     try {
-      return await sendRawHttpOverSocket(socket, target, remaining, start);
+      return await sendRawHttpOverSocket(socket, target, remaining, start, signal);
     } finally {
       socket.destroy();
     }
@@ -362,18 +474,32 @@ async function requestViaSocksProxy(
     let settled = false;
     const tlsSocket = tls.connect({
       socket,
-      servername: target.hostname,
-      rejectUnauthorized: false,
+      servername: net.isIP(target.hostname) ? undefined : target.hostname,
+      rejectUnauthorized: strictTls,
     });
+
+    const onAbort = () => {
+      finish({
+        ok: false,
+        statusCode: 0,
+        headers: {},
+        body: '',
+        latencyMs: Date.now() - start,
+        error: 'Aborted',
+      });
+    };
 
     const finish = (res: ProxyHttpResponse) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       clearTimeout(timer);
       tlsSocket.destroy();
       socket.destroy();
       resolve(res);
     };
+
+    signal?.addEventListener('abort', onAbort, { once: true });
 
     const timer = setTimeout(() => {
       finish({
@@ -388,7 +514,7 @@ async function requestViaSocksProxy(
 
     tlsSocket.once('secureConnect', () => {
       const rem = Math.max(1000, timeoutMs - (Date.now() - start));
-      sendRawHttpOverSocket(tlsSocket, target, rem, start)
+      sendRawHttpOverSocket(tlsSocket, target, rem, start, signal)
         .then(finish)
         .catch((err) =>
           finish({
@@ -424,16 +550,40 @@ function sendRawHttpOverSocket(
   target: URL,
   timeoutMs: number,
   start: number,
+  signal?: AbortSignal,
 ): Promise<ProxyHttpResponse> {
   return new Promise((resolve) => {
     let settled = false;
+    let req: http.ClientRequest | null = null;
+
+    const onAbort = () => {
+      try {
+        req?.destroy(new Error('Aborted'));
+      } catch {}
+      finish({
+        ok: false,
+        statusCode: 0,
+        headers: {},
+        body: '',
+        latencyMs: Date.now() - start,
+        error: 'Aborted',
+      });
+    };
+
     const finish = (res: ProxyHttpResponse) => {
       if (settled) return;
       settled = true;
+      signal?.removeEventListener('abort', onAbort);
       resolve(res);
     };
 
-    const req = http.request(
+    if (signal?.aborted) {
+      onAbort();
+      return;
+    }
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    req = http.request(
       {
         host: target.hostname,
         port: target.port ? Number(target.port) : target.protocol === 'https:' ? 443 : 80,
@@ -484,7 +634,7 @@ function sendRawHttpOverSocket(
     );
 
     req.setTimeout(timeoutMs, () => {
-      req.destroy(new Error('HTTP over tunnel timeout'));
+      req?.destroy(new Error('HTTP over tunnel timeout'));
     });
 
     req.on('error', (err) => {

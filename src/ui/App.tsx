@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import {
   Activity,
   AppWindow,
@@ -6,11 +6,14 @@ import {
   LayoutGrid,
   Menu,
   Moon,
+  Pause,
+  Play,
   Radar,
   RefreshCw,
   Search,
   Server,
   Settings,
+  Square,
   Star,
   Sun,
 } from 'lucide-react';
@@ -213,16 +216,22 @@ export const App: React.FC = () => {
     [],
   );
 
+  const scanRefreshTimerRef = useRef<number | null>(null);
+
   const loadAliveProxies = useCallback(async () => {
     try {
-      const res = await api.listProxies({ status: 'ALL', sortBy: 'quality', sortDir: 'desc', limit: 400 });
+      const res = await api.listProxies({ status: 'ALL', sortBy: 'quality', sortDir: 'desc', limit: 600 });
       const usable = res.items
         .filter((p) => p.status !== 'dead' || p.isFavorite)
         .sort((a, b) => {
           const rank = (s: ProxyRecord['status']) => (s === 'alive' ? 0 : s === 'unchecked' ? 1 : 2);
           const diff = rank(a.status) - rank(b.status);
           if (diff !== 0) return diff;
-          return (b.qualityScore ?? 0) - (a.qualityScore ?? 0);
+          if (a.supportsHttps !== b.supportsHttps) return a.supportsHttps ? -1 : 1;
+          if ((b.qualityScore ?? 0) !== (a.qualityScore ?? 0)) {
+            return (b.qualityScore ?? 0) - (a.qualityScore ?? 0);
+          }
+          return (a.latencyMs ?? 999999) - (b.latencyMs ?? 999999);
         });
       setAliveProxies(usable);
     } catch {
@@ -261,9 +270,15 @@ export const App: React.FC = () => {
           const next = exists
             ? prev.map((p) => (p.id === ev.payload.id ? ev.payload : p))
             : [ev.payload, ...prev];
-          return next.slice(0, 300);
+          return next.slice(0, 600);
         });
-        setRefreshSignal((s) => s + 1);
+        // Throttle table reload to at most once every 2s so Kho Proxy Pro doesn't flicker during live scans
+        if (!scanRefreshTimerRef.current) {
+          scanRefreshTimerRef.current = window.setTimeout(() => {
+            scanRefreshTimerRef.current = null;
+            setRefreshSignal((s) => s + 1);
+          }, 2000);
+        }
       } else if (ev.type === 'recheck:progress') {
         setRecheckProgress(ev.payload);
       } else if (ev.type === 'benchmark:progress') {
@@ -271,13 +286,23 @@ export const App: React.FC = () => {
       } else if (ev.type === 'gateway:status') {
         setGatewayStatus(ev.payload);
       } else if (ev.type === 'proxies:changed') {
+        if (scanRefreshTimerRef.current) {
+          window.clearTimeout(scanRefreshTimerRef.current);
+          scanRefreshTimerRef.current = null;
+        }
         setRefreshSignal((s) => s + 1);
         void loadAliveProxies();
         void api.getAnalytics().then(setAnalytics).catch(() => {});
       }
     });
 
-    return () => disconnect();
+    return () => {
+      if (scanRefreshTimerRef.current) {
+        window.clearTimeout(scanRefreshTimerRef.current);
+        scanRefreshTimerRef.current = null;
+      }
+      disconnect();
+    };
   }, [loadInitialState, loadAliveProxies]);
 
   const handleDataMutated = useCallback(() => {
@@ -336,6 +361,16 @@ export const App: React.FC = () => {
     [pushToast],
   );
 
+  const handleStopBenchmark = useCallback(async () => {
+    try {
+      const prog = await api.stopBenchmark();
+      setBenchmarkProgress(prog);
+      pushToast('Đã dừng tiến trình đo tốc độ & ma trận.', 'warning');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Lỗi dừng đo tốc độ', 'danger');
+    }
+  }, [pushToast]);
+
   const handleQuickScan = useCallback(async () => {
     setActiveView('harvester');
     setMobileNavOpen(false);
@@ -351,6 +386,26 @@ export const App: React.FC = () => {
       pushToast('Đã bắt đầu quét & kiểm thử proxy tự động', 'info');
     }
   }, [scanProgress.running, settings, pushToast]);
+
+  const handleTogglePauseScan = useCallback(async () => {
+    try {
+      const p = scanProgress.paused ? await api.resumeScan() : await api.pauseScan();
+      setScanProgress(p);
+      pushToast(p.paused ? 'Đã tạm dừng quét proxy' : 'Đã tiếp tục quét proxy', 'warning');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Lỗi tạm dừng quét', 'danger');
+    }
+  }, [scanProgress.paused, pushToast]);
+
+  const handleStopScan = useCallback(async () => {
+    try {
+      const p = await api.stopScan();
+      setScanProgress(p);
+      pushToast('Đã dừng hẳn tiến trình quét proxy', 'warning');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Lỗi dừng quét', 'danger');
+    }
+  }, [pushToast]);
 
   const handleRecheckAllFavorites = useCallback(async () => {
     setRecheckInitScope('favorites');
@@ -555,7 +610,7 @@ export const App: React.FC = () => {
           <div className="brand-mark">PX</div>
           <span className="brand-title">PCGX Proxy Manager</span>
           <span className="runtime-pill">
-            {desktop ? 'v2.0 Desktop' : 'v2.0 Web'}
+            {desktop ? 'v2.0.1 Desktop' : 'v2.0.1 Web'}
           </span>
         </div>
 
@@ -617,15 +672,40 @@ export const App: React.FC = () => {
             {theme === 'dark' ? <Sun size={15} /> : <Moon size={15} />}
           </button>
 
-          <button
-            id="btn-quick-scan"
-            type="button"
-            className="btn btn-primary"
-            onClick={() => void handleQuickScan()}
-          >
-            <RefreshCw size={14} className={scanProgress.running ? 'pulse-live' : ''} />
-            <span>{scanProgress.running ? 'Đang quét...' : 'Quét ngay'}</span>
-          </button>
+          {scanProgress.running ? (
+            <div style={{ display: 'inline-flex', alignItems: 'center', gap: 5 }}>
+              <button
+                id="btn-header-pause-scan"
+                type="button"
+                className="btn btn-sm"
+                onClick={() => void handleTogglePauseScan()}
+                title={scanProgress.paused ? 'Tiếp tục tiến trình quét' : 'Tạm dừng tiến trình quét'}
+              >
+                {scanProgress.paused ? <Play size={13} /> : <Pause size={13} />}
+                <span>{scanProgress.paused ? 'Tiếp tục' : 'Tạm dừng'}</span>
+              </button>
+              <button
+                id="btn-header-stop-scan"
+                type="button"
+                className="btn btn-sm btn-danger"
+                onClick={() => void handleStopScan()}
+                title="Dừng hẳn tiến trình quét proxy"
+              >
+                <Square size={12} />
+                <span>Dừng hẳn</span>
+              </button>
+            </div>
+          ) : (
+            <button
+              id="btn-quick-scan"
+              type="button"
+              className="btn btn-primary"
+              onClick={() => void handleQuickScan()}
+            >
+              <RefreshCw size={14} />
+              <span>Quét ngay</span>
+            </button>
+          )}
         </div>
       </header>
 
@@ -805,6 +885,7 @@ export const App: React.FC = () => {
               onOpenInBrowserTab={handleOpenInBrowserTab}
               onPinToGateway={(p) => void handlePinToGateway(p)}
               onStartBenchmark={(ids) => void handleStartBenchmark(ids)}
+              onStopBenchmark={() => void handleStopBenchmark()}
               onOpenImport={() => setShowImport(true)}
               onEditProxy={(p) => setEditingProxy(p)}
               onGoToHarvester={() => navigateView('harvester')}
